@@ -1,9 +1,18 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import admin from 'firebase-admin';
 
-// Inicializar Gemini
+// 1. INICIALIZAR FIREBASE ADMIN (Seguro para entorno Serverless de Vercel)
+if (!admin.apps.length) {
+  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount)
+  });
+}
+const db = admin.firestore();
+
+// 2. INICIALIZAR GEMINI
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
-// Lista de modelos en orden de prioridad (si uno falla por 503/429, pasa al siguiente)
 const MODELOS_RESPALDO = [
   process.env.GEMINI_MODEL || 'gemini-flash-latest',
   'gemini-flash-lite-latest',
@@ -12,52 +21,68 @@ const MODELOS_RESPALDO = [
 ];
 
 export default async function handler(req, res) {
-  // 1. VALIDACIÓN DEL WEBHOOK (GET)
+  // VALIDACIÓN DEL WEBHOOK (GET)
   if (req.method === 'GET') {
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
-    const verify_token = process.env.WEBHOOK_VERIFY_TOKEN;
 
-    if (mode === 'subscribe' && token === verify_token) {
+    if (mode === 'subscribe' && token === process.env.WEBHOOK_VERIFY_TOKEN) {
       return res.status(200).send(challenge);
     }
     return res.status(403).json({ error: 'Token incorrecto' });
   }
 
-  // 2. RECEPCIÓN Y PROCESAMIENTO DE MENSAJES (POST)
+  // RECEPCIÓN DE MENSAJES (POST)
   if (req.method === 'POST') {
     try {
       const body = req.body;
 
       if (body.object === 'whatsapp_business_account') {
-        const entry = body.entry?.[0];
-        const changes = entry?.changes?.[0];
-        const value = changes?.value;
+        const value = body.entry?.[0]?.changes?.[0]?.value;
         const messages = value?.messages;
+        const phoneId = value?.metadata?.phone_number_id || process.env.WHATSAPP_PHONE_ID;
 
-        // Procesar solo si es un mensaje entrante de texto
         if (messages && messages[0] && messages[0].type === 'text') {
           const numeroRemitente = normalizarNumero(messages[0].from);
+          const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
           const textoRecibido = messages[0].text.body;
 
-          console.log(`Recibido de ${numeroRemitente}: ${textoRecibido}`);
+          console.log(`Recibido de ${numeroRemitente} (${nombrePerfil}): ${textoRecibido}`);
 
-          // A. Generar respuesta con Gemini (con respaldo automático)
-          const respuestaIA = await generarRespuestaConRespaldo(textoRecibido);
+          // A. Leer configuración del negocio desde Firestore
+          const configNegocio = await obtenerConfigNegocio(phoneId);
+          if (!configNegocio.botActivo) {
+            console.log(`Bot pausado para el negocio ${phoneId}. No se responde.`);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
+          // B. Registrar/actualizar cliente y obtener historial reciente
+          const clienteRef = db.collection('clientes').doc(numeroRemitente);
+          await registrarOActualizarCliente(clienteRef, nombrePerfil);
+          const historial = await obtenerHistorial(clienteRef, 8);
+
+          // C. Guardar el mensaje del usuario en Firestore
+          await guardarMensaje(clienteRef, 'user', textoRecibido);
+
+          // D. Generar respuesta con Gemini usando el prompt del negocio + historial
+          const respuestaIA = await generarRespuestaConMemoria(
+            configNegocio.systemPrompt,
+            historial,
+            textoRecibido
+          );
           console.log(`Respuesta de IA: ${respuestaIA}`);
 
-          // B. Enviar la respuesta por WhatsApp
-          await enviarMensajeWhatsApp(numeroRemitente, respuestaIA);
+          // E. Guardar respuesta de la IA en Firestore y enviar por WhatsApp
+          await guardarMensaje(clienteRef, 'model', respuestaIA);
+          await enviarMensajeWhatsApp(phoneId, numeroRemitente, respuestaIA);
         }
       }
 
-      // Siempre devolver 200 OK rápido para que Meta no reintente en bucle
       return res.status(200).send('EVENT_RECEIVED');
 
     } catch (error) {
       console.error('Error crítico procesando el webhook:', error);
-      // Devolver 200 evita que Meta reenvíe el mismo webhook repetidamente
       return res.status(200).send('EVENT_RECEIVED');
     }
   }
@@ -65,17 +90,82 @@ export default async function handler(req, res) {
   return res.status(405).json({ error: 'Método no permitido' });
 }
 
-// --- GENERACIÓN CON FALLBACK AUTOMÁTICO ---
-async function generarRespuestaConRespaldo(textoUsuario) {
-  const prompt = `Un usuario de WhatsApp dice: "${textoUsuario}". Responde de manera breve, amigable y natural, ideal para un chat de celular.`;
+// --- FUNCIONES DE FIRESTORE ---
 
-  // Eliminar duplicados por si GEMINI_MODEL coincide con uno de la lista
+async function obtenerConfigNegocio(phoneId) {
+  const doc = await db.collection('negocios').doc(phoneId).get();
+  if (doc.exists) {
+    return doc.data();
+  }
+  // Configuración por defecto si aún no se crea el documento
+  return {
+    botActivo: true,
+    systemPrompt: 'Eres un asistente virtual amigable y breve para WhatsApp.'
+  };
+}
+
+async function registrarOActualizarCliente(clienteRef, nombrePerfil) {
+  const doc = await clienteRef.get();
+  if (!doc.exists) {
+    await clienteRef.set({
+      nombre: nombrePerfil,
+      estado: 'activo',
+      fecha_registro: admin.firestore.FieldValue.serverTimestamp(),
+      ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
+    });
+  } else {
+    await clienteRef.update({
+      ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+}
+
+async function obtenerHistorial(clienteRef, limite = 8) {
+  const snapshot = await clienteRef
+    .collection('mensajes')
+    .orderBy('timestamp', 'desc')
+    .limit(limite)
+    .get();
+
+  // Invertimos para orden cronológico y damos el formato que exige Gemini
+  const historial = snapshot.docs.reverse().map(doc => {
+    const data = doc.data();
+    return {
+      role: data.role, // 'user' o 'model'
+      parts: [{ text: data.text }]
+    };
+  });
+
+  // Gemini exige que el historial comience siempre con un mensaje de 'user'
+  while (historial.length > 0 && historial[0].role !== 'user') {
+    historial.shift();
+  }
+
+  return historial;
+}
+
+async function guardarMensaje(clienteRef, role, text) {
+  await clienteRef.collection('mensajes').add({
+    role,
+    text,
+    timestamp: admin.firestore.FieldValue.serverTimestamp()
+  });
+}
+
+// --- GENERACIÓN CON MEMORIA Y FALLBACK ---
+
+async function generarRespuestaConMemoria(systemPrompt, historial, textoUsuario) {
   const modelosUnicos = [...new Set(MODELOS_RESPALDO)];
 
   for (const nombreModelo of modelosUnicos) {
     try {
-      const model = genAI.getGenerativeModel({ model: nombreModelo });
-      const result = await model.generateContent(prompt);
+      const model = genAI.getGenerativeModel({
+        model: nombreModelo,
+        systemInstruction: systemPrompt
+      });
+
+      const chat = model.startChat({ history: historial });
+      const result = await chat.sendMessage(textoUsuario);
       const texto = result.response.text();
 
       if (texto) {
@@ -83,35 +173,25 @@ async function generarRespuestaConRespaldo(textoUsuario) {
         return texto;
       }
     } catch (err) {
-      console.warn(`Fallo con ${nombreModelo} (${err.status || err.message}). Probando siguiente modelo...`);
+      console.warn(`Fallo con ${nombreModelo} (${err.status || err.message}). Probando respaldo...`);
     }
   }
 
-  // Contingencia si todos los modelos de Google están caídos al mismo tiempo
   return 'Hola, en este momento tengo mucha demanda en el sistema. ¿Podrías repetirme tu mensaje en un par de minutos?';
 }
 
-// --- NORMALIZACIÓN DE NÚMEROS DE MÉXICO ---
+// --- UTILIDADES WHATSAPP ---
+
 function normalizarNumero(numero) {
-  // Convierte 521XXXXXXXXXX (13 dígitos) a 52XXXXXXXXXX (12 dígitos)
   if (numero.startsWith('521') && numero.length === 13) {
     return '52' + numero.slice(3);
   }
   return numero;
 }
 
-// --- ENVÍO DE MENSAJE A META CLOUD API ---
-async function enviarMensajeWhatsApp(numeroDestino, texto) {
+async function enviarMensajeWhatsApp(phoneId, numeroDestino, texto) {
   const token = process.env.WHATSAPP_TOKEN;
-  const phoneId = process.env.WHATSAPP_PHONE_ID;
   const url = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
-
-  const payload = {
-    messaging_product: 'whatsapp',
-    to: numeroDestino,
-    type: 'text',
-    text: { body: texto }
-  };
 
   const respuesta = await fetch(url, {
     method: 'POST',
@@ -119,7 +199,12 @@ async function enviarMensajeWhatsApp(numeroDestino, texto) {
       'Authorization': `Bearer ${token}`,
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify(payload)
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: numeroDestino,
+      type: 'text',
+      text: { body: texto }
+    })
   });
 
   if (!respuesta.ok) {
