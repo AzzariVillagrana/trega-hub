@@ -14,8 +14,8 @@ const db = admin.firestore();
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
 const MODELOS_RESPALDO = [
-  process.env.GEMINI_MODEL || 'gemini-flash-latest',
-  'gemini-flash-lite-latest',
+  process.env.GEMINI_MODEL || 'gemini-flash-lite-latest',
+  'gemini-flash-latest',
   'gemini-2.0-flash',
   'gemini-pro-latest'
 ];
@@ -45,6 +45,14 @@ export default async function handler(req, res) {
 
         if (messages && messages[0] && messages[0].type === 'text') {
           const mensaje = messages[0];
+          const messageId = mensaje.id;
+          
+          // CANDADO ANTI-DUPLICADOS (Evita respuestas dobles si Meta reintenta)
+          const esNuevo = await registrarMensajeUnico(messageId);
+          if (!esNuevo) {
+            console.log(`Mensaje duplicado ignorado: ${messageId}`);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
           const numeroRemitente = normalizarNumero(mensaje.from);
           const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
           const textoRecibido = mensaje.text.body;
@@ -355,4 +363,22 @@ async function enviarMensajeWhatsApp(phoneId, numeroDestino, texto) {
 
   console.log(`Mensaje entregado con éxito a ${numeroDestino}.`);
   return data.messages?.[0]?.id || null;
+}
+
+async function registrarMensajeUnico(messageId) {
+  if (!messageId) return true;
+  try {
+    // .create() falla automáticamente si el documento ya existe
+    await db.collection('mensajes_procesados').doc(messageId).create({
+      procesado_en: admin.firestore.FieldValue.serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    // Código 6 en gRPC/Firestore = ALREADY_EXISTS
+    if (error.code === 6 || error.message?.includes('ALREADY_EXISTS')) {
+      return false;
+    }
+    console.error('Error verificando duplicado:', error);
+    return true;
+  }
 }
