@@ -46,16 +46,17 @@ export default async function handler(req, res) {
         if (messages && messages[0] && messages[0].type === 'text') {
           const mensaje = messages[0];
           const messageId = mensaje.id;
-          
-          // CANDADO ANTI-DUPLICADOS (Evita respuestas dobles si Meta reintenta)
+
+          // CANDADO ANTI-DUPLICADOS
           const esNuevo = await registrarMensajeUnico(messageId);
           if (!esNuevo) {
             console.log(`Mensaje duplicado ignorado: ${messageId}`);
             return res.status(200).send('EVENT_RECEIVED');
           }
+
           const numeroRemitente = normalizarNumero(mensaje.from);
           const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
-          const textoRecibido = mensaje.text.body;
+          const textoRecibido = mensaje.text.body.trim();
           const mensajeCitadoId = mensaje.context?.id || null;
 
           console.log(`Recibido de ${numeroRemitente} (${nombrePerfil}): ${textoRecibido}`);
@@ -63,9 +64,16 @@ export default async function handler(req, res) {
           const configNegocio = await obtenerConfigNegocio(phoneId);
 
           // =========================================================
-          // RUTA A: VERIFICAR SI ES EL ADMIN RESOLVIENDO UNA ESCALACIÓN
+          // RUTA A: PANEL DE ADMINISTRADOR POR WHATSAPP
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
+            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /ayuda)
+            if (textoRecibido.startsWith('/')) {
+              await procesarComandoAdmin(phoneId, configNegocio, textoRecibido);
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A2. Respuesta a una escalación pendiente
             const escalacion = await buscarEscalacionPendiente(phoneId, mensajeCitadoId);
             if (escalacion) {
               await procesarSolucionAdmin(phoneId, configNegocio, escalacion, textoRecibido);
@@ -93,7 +101,6 @@ export default async function handler(req, res) {
           const historial = await obtenerHistorial(clienteRef, 8);
           await guardarMensaje(clienteRef, 'user', textoRecibido);
 
-          // Inyectar regla de escalación al prompt del negocio
           const promptConReglas = `${configNegocio.systemPrompt}
 
 REGLA ESTRICTA DE ESCALACIÓN:
@@ -107,7 +114,6 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
             textoRecibido
           );
 
-          // ¿La IA decidió escalar a humano?
           if (respuestaIA.trim().startsWith('[ESCALAR]')) {
             const resumenProblema = respuestaIA.replace('[ESCALAR]', '').trim();
             await ejecutarEscalacion(
@@ -120,7 +126,6 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
               resumenProblema
             );
           } else {
-            // Respuesta normal al cliente
             await guardarMensaje(clienteRef, 'model', respuestaIA);
             await enviarMensajeWhatsApp(phoneId, numeroRemitente, respuestaIA);
           }
@@ -138,10 +143,72 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
   return res.status(405).json({ error: 'Método no permitido' });
 }
 
+// --- COMANDOS DE ADMINISTRADOR ---
+
+async function procesarComandoAdmin(phoneId, configNegocio, texto) {
+  const comando = texto.split(' ')[0].toLowerCase();
+  const negocioRef = db.collection('negocios').doc(phoneId);
+
+  if (comando === '/pausar') {
+    await negocioRef.update({ botActivo: false });
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⏸️ *Bot pausado globalmente.* Ningún cliente recibirá respuestas automáticas hasta que envíes /activar.');
+    return;
+  }
+
+  if (comando === '/activar') {
+    await negocioRef.update({ botActivo: true });
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '▶️ *Bot activado.* Trega está respondiendo automáticamente.');
+    return;
+  }
+
+  if (comando === '/estado') {
+    const pendientesSnap = await db.collection('escalaciones')
+      .where('estado', '==', 'pendiente')
+      .get();
+    const pendientes = pendientesSnap.docs.filter(d => d.data().phoneId === phoneId).length;
+    const estadoBot = configNegocio.botActivo ? '🟢 Activo' : '🔴 Pausado';
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `📊 *Estado de Trega*\n\n• Bot global: ${estadoBot}\n• Escalaciones pendientes: ${pendientes}`
+    );
+    return;
+  }
+
+  if (comando === '/pendientes') {
+    const snapshot = await db.collection('escalaciones')
+      .where('estado', '==', 'pendiente')
+      .get();
+    const docs = snapshot.docs
+      .map(d => d.data())
+      .filter(d => d.phoneId === phoneId);
+
+    if (docs.length === 0) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '✅ No tienes escalaciones pendientes.');
+      return;
+    }
+
+    const lista = docs.map((d, i) => `${i + 1}. *${d.clienteNombre}* (${d.clienteTelefono})\n   _${d.resumen}_`).join('\n\n');
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `📋 *Escalaciones pendientes (${docs.length}):*\n\n${lista}\n\n_Cita el mensaje de alerta o responde directo para atender la más reciente._`
+    );
+    return;
+  }
+
+  // /ayuda o comando desconocido
+  await enviarMensajeWhatsApp(
+    phoneId,
+    configNegocio.adminPhone,
+    `🛠️ *Comandos de Administrador*\n\n• */estado* — Ver estado del bot y pendientes\n• */pendientes* — Listar clientes esperando respuesta\n• */pausar* — Apagar el bot globalmente\n• */activar* — Encender el bot globalmente`
+  );
+}
+
 // --- LÓGICA DE ESCALACIÓN Y ADMIN ---
 
 async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroCliente, nombreCliente, ultimoMensaje, resumen) {
-  // 1. Avisar al cliente y pausar el bot para ese chat
   const mensajeEspera = 'Dame un momento, estoy consultando esto con el equipo para darte una respuesta exacta. Enseguida te confirmo.';
   await clienteRef.update({ botPausado: true });
   await guardarMensaje(clienteRef, 'model', mensajeEspera);
@@ -152,16 +219,26 @@ async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroClie
     return;
   }
 
-  // 2. Notificar al administrador a su WhatsApp personal
-  const textoAdmin = `🚨 *Intervención requerida*\n\n` +
-    `👤 *Cliente:* ${nombreCliente} (${numeroCliente})\n` +
-    `💬 *Dijo:* "${ultimoMensaje}"\n` +
-    `📋 *Contexto:* ${resumen}\n\n` +
-    `_Responde a este mensaje con la solución y yo se la redacto y envío al cliente._`;
+  // 1. Intentar enviar con la Plantilla 24/7 (alerta_escalacion)
+  let adminMessageId = await enviarPlantillaEscalacion(
+    phoneId,
+    configNegocio.adminPhone,
+    `${nombreCliente} (${numeroCliente})`,
+    ultimoMensaje,
+    resumen
+  );
 
-  const adminMessageId = await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, textoAdmin);
+  // 2. Respaldo: si la plantilla aún está en revisión o falta método de pago, enviar texto normal
+  if (!adminMessageId) {
+    const textoAdmin = `🚨 *Intervención requerida*\n\n` +
+      `👤 *Cliente:* ${nombreCliente} (${numeroCliente})\n` +
+      `💬 *Dijo:* "${ultimoMensaje}"\n` +
+      `📋 *Contexto:* ${resumen}\n\n` +
+      `_Responde a este mensaje con la solución y yo se la redacto y envío al cliente._`;
 
-  // 3. Guardar la escalación pendiente en Firestore
+    adminMessageId = await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, textoAdmin);
+  }
+
   await db.collection('escalaciones').add({
     phoneId,
     clienteTelefono: numeroCliente,
@@ -187,13 +264,11 @@ async function buscarEscalacionPendiente(phoneId, mensajeCitadoId) {
 
   if (docs.length === 0) return null;
 
-  // Prioridad 1: Si el admin citó (respondió directo) un mensaje de alerta específico
   if (mensajeCitadoId) {
     const exacta = docs.find(d => d.adminMessageId === mensajeCitadoId);
     if (exacta) return exacta;
   }
 
-  // Prioridad 2: La escalación pendiente más reciente
   docs.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
   return docs[0];
 }
@@ -202,7 +277,6 @@ async function procesarSolucionAdmin(phoneId, configNegocio, escalacion, instruc
   const clienteRef = db.collection('clientes').doc(escalacion.clienteTelefono);
   const historial = await obtenerHistorial(clienteRef, 6);
 
-  // 1. Pedir a Gemini que redacte la respuesta profesional basada en tu instrucción
   const promptRedaccion = `${configNegocio.systemPrompt}
 
 TAREA ACTUAL:
@@ -217,12 +291,10 @@ Redacta un mensaje natural, claro y profesional para enviarle directamente al cl
     `Redacta la respuesta para el cliente siguiendo la instrucción: ${instruccionAdmin}`
   );
 
-  // 2. Enviar al cliente, guardar en su historial y reactivar su bot
   await enviarMensajeWhatsApp(phoneId, escalacion.clienteTelefono, respuestaParaCliente);
   await guardarMensaje(clienteRef, 'model', respuestaParaCliente);
   await clienteRef.update({ botPausado: false });
 
-  // 3. Cerrar la escalación en Firestore
   await db.collection('escalaciones').doc(escalacion.id).update({
     estado: 'resuelta',
     instruccionAdmin,
@@ -230,7 +302,6 @@ Redacta un mensaje natural, claro y profesional para enviarle directamente al cl
     fecha_resolucion: admin.firestore.FieldValue.serverTimestamp()
   });
 
-  // 4. Confirmar al administrador
   await enviarMensajeWhatsApp(
     phoneId,
     configNegocio.adminPhone,
@@ -239,6 +310,22 @@ Redacta un mensaje natural, claro y profesional para enviarle directamente al cl
 }
 
 // --- FUNCIONES DE FIRESTORE ---
+
+async function registrarMensajeUnico(messageId) {
+  if (!messageId) return true;
+  try {
+    await db.collection('mensajes_procesados').doc(messageId).create({
+      procesado_en: admin.firestore.FieldValue.serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    if (error.code === 6 || error.message?.includes('ALREADY_EXISTS')) {
+      return false;
+    }
+    console.error('Error verificando duplicado:', error);
+    return true;
+  }
+}
 
 async function obtenerConfigNegocio(phoneId) {
   const doc = await db.collection('negocios').doc(phoneId).get();
@@ -336,6 +423,57 @@ function normalizarNumero(numero) {
   return numero;
 }
 
+// Limpia saltos de línea que Meta prohíbe dentro de parámetros de plantilla
+function limpiarParametroPlantilla(texto) {
+  return String(texto || '-')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 900);
+}
+
+async function enviarPlantillaEscalacion(phoneId, numeroDestino, cliente, mensaje, contexto) {
+  const token = process.env.WHATSAPP_TOKEN;
+  const url = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
+
+  const respuesta = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: numeroDestino,
+      type: 'template',
+      template: {
+        name: 'alerta_escalacion',
+        language: { code: 'es_MX' },
+        components: [
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: limpiarParametroPlantilla(cliente) },
+              { type: 'text', text: limpiarParametroPlantilla(mensaje) },
+              { type: 'text', text: limpiarParametroPlantilla(contexto) }
+            ]
+          }
+        ]
+      }
+    })
+  });
+
+  const data = await respuesta.json();
+
+  if (!respuesta.ok) {
+    console.warn('No se pudo enviar plantilla (se usará texto normal):', data?.error?.message || data);
+    return null;
+  }
+
+  console.log(`Plantilla alerta_escalacion enviada con éxito a ${numeroDestino}.`);
+  return data.messages?.[0]?.id || null;
+}
+
 async function enviarMensajeWhatsApp(phoneId, numeroDestino, texto) {
   const token = process.env.WHATSAPP_TOKEN;
   const url = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
@@ -363,22 +501,4 @@ async function enviarMensajeWhatsApp(phoneId, numeroDestino, texto) {
 
   console.log(`Mensaje entregado con éxito a ${numeroDestino}.`);
   return data.messages?.[0]?.id || null;
-}
-
-async function registrarMensajeUnico(messageId) {
-  if (!messageId) return true;
-  try {
-    // .create() falla automáticamente si el documento ya existe
-    await db.collection('mensajes_procesados').doc(messageId).create({
-      procesado_en: admin.firestore.FieldValue.serverTimestamp()
-    });
-    return true;
-  } catch (error) {
-    // Código 6 en gRPC/Firestore = ALREADY_EXISTS
-    if (error.code === 6 || error.message?.includes('ALREADY_EXISTS')) {
-      return false;
-    }
-    console.error('Error verificando duplicado:', error);
-    return true;
-  }
 }
