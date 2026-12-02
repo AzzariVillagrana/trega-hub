@@ -128,16 +128,24 @@ REGLAS DE RESPUESTA PARA WHATSAPP:
 - Sé breve, claro y usa formato limpio de WhatsApp (*negritas* y listas cortas).
 - Cierra siempre con una pregunta corta que avance la venta o resuelva el siguiente paso.
 
+EXTRACCIÓN AUTOMÁTICA DE DATOS (OCULTO PARA EL CLIENTE):
+Si en este mensaje el cliente menciona alguno de estos datos: nombre de su negocio/restaurante, cantidad de mesas, ciudad o paquete de interés, agrega EXACTAMENTE al final de tu respuesta una etiqueta JSON con SOLO los campos nuevos que detectaste:
+[LEAD:{"negocio":"Nombre","mesas":15,"ciudad":"Tepic","interes":"Paquete Restaurante"}]
+(No inventes campos que el cliente no haya dicho. Si no dio datos nuevos, no agregues la etiqueta).
+
 REGLA ESTRICTA DE ESCALACIÓN:
 Si el cliente pide algo que NO está en la información oficial, solicita descuentos especiales, requiere aprobación, soporte técnico específico o pide hablar con un humano, NO inventes la respuesta.
-Responde ÚNICAMENTE iniciando con la etiqueta [ESCALAR] seguida de un resumen breve para el administrador.
+Responde iniciando con la etiqueta [ESCALAR] seguida de un resumen breve para el administrador (puedes incluir la etiqueta [LEAD:{...}] al final si también dio datos).
 Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento por pago anual.`;
 
-          const respuestaIA = await generarRespuestaConMemoria(
+          const respuestaCruda = await generarRespuestaConMemoria(
             promptConReglas,
             historial,
             entrada.partesGemini
           );
+
+          // Extraer y guardar datos de lead si Gemini los detectó, y limpiar el texto para WhatsApp
+          const respuestaIA = await extraerYGuardarLead(clienteRef, respuestaCruda);
 
           if (respuestaIA.trim().startsWith('[ESCALAR]')) {
             const resumenProblema = respuestaIA.replace('[ESCALAR]', '').trim();
