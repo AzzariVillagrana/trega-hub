@@ -37,7 +37,8 @@ export default async function handler(req, res) {
           console.log(`Recibido de ${numeroRemitente}: ${textoRecibido}`);
 
           // A. Mandar el texto a Gemini
-          const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+          const modelName = process.env.GEMINI_MODEL || "gemini-flash-latest";
+          const model = genAI.getGenerativeModel({ model: modelName });
           const prompt = `Un usuario de WhatsApp dice: "${textoRecibido}". Responde de manera breve, amigable y natural, ideal para un chat de celular.`;
           
           const result = await model.generateContent(prompt);
