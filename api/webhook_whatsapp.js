@@ -231,8 +231,18 @@ async function descargarMediaWhatsApp(mediaId) {
 // --- COMANDOS DE ADMINISTRADOR ---
 
 async function procesarComandoAdmin(phoneId, configNegocio, texto) {
-  const comando = texto.split(' ')[0].toLowerCase();
+  const partes = texto.trim().split(/\s+/);
+  const comando = partes[0].toLowerCase();
+  const restoTexto = texto.trim().slice(comando.length).trim();
   const negocioRef = db.collection('negocios').doc(phoneId);
+
+  // Normaliza teléfonos escritos por el admin (acepta 10 dígitos, 52... o 521...)
+  const limpiarTel = (raw) => {
+    const digitos = String(raw || '').replace(/\D/g, '');
+    if (digitos.length === 10) return '52' + digitos;
+    if (digitos.startsWith('521') && digitos.length === 13) return '52' + digitos.slice(3);
+    return digitos;
+  };
 
   if (comando === '/pausar') {
     await negocioRef.update({ botActivo: false });
@@ -283,10 +293,97 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     return;
   }
 
+  if (comando === '/prompt') {
+    if (!restoTexto) {
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `📝 *Prompt actual:*\n\n${configNegocio.systemPrompt || '(Sin configurar)'}\n\n_Para cambiarlo, envía: /prompt [nuevas instrucciones]_`
+      );
+      return;
+    }
+
+    await negocioRef.update({ systemPrompt: restoTexto });
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `✅ *Prompt actualizado en Firestore.*\n\nNuevo prompt:\n"${restoTexto}"`
+    );
+    return;
+  }
+
+  if (comando === '/reactivar') {
+    const tel = limpiarTel(partes[1]);
+    if (!tel || tel.length < 10) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Uso correcto: */reactivar 3111540538*');
+      return;
+    }
+
+    const clienteRef = db.collection('clientes').doc(tel);
+    const clienteDoc = await clienteRef.get();
+
+    if (!clienteDoc.exists) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `⚠️ No encontré ningún cliente registrado con el número *${tel}*.`);
+      return;
+    }
+
+    await clienteRef.update({ botPausado: false });
+
+    // Cerrar escalaciones pendientes de ese cliente para mantener limpia la lista
+    const escSnap = await db.collection('escalaciones')
+      .where('estado', '==', 'pendiente')
+      .get();
+
+    const cierres = escSnap.docs
+      .filter(d => d.data().phoneId === phoneId && d.data().clienteTelefono === tel)
+      .map(d => d.ref.update({
+        estado: 'resuelta',
+        instruccionAdmin: 'Reactivado manualmente con /reactivar',
+        fecha_resolucion: admin.firestore.FieldValue.serverTimestamp()
+      }));
+    await Promise.all(cierres);
+
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `✅ Bot reactivado para *${tel}* (${cierres.length} escalaciones cerradas).`);
+    return;
+  }
+
+  if (comando === '/escribir') {
+    const tel = limpiarTel(partes[1]);
+    const mensajeTexto = partes.slice(2).join(' ').trim();
+
+    if (!tel || tel.length < 10 || !mensajeTexto) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Uso correcto: */escribir 3111540538 Hola, te confirmo tu cita*');
+      return;
+    }
+
+    const enviadoId = await enviarMensajeWhatsApp(phoneId, tel, mensajeTexto);
+    if (!enviadoId) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `❌ No se pudo enviar el mensaje a *${tel}* (revisa los logs de Vercel; recuerda que si pasaron más de 24h desde su último mensaje, Meta bloquea texto libre).`);
+      return;
+    }
+
+    // Guardar en Firestore para que la IA tenga contexto si el cliente responde
+    const clienteRef = db.collection('clientes').doc(tel);
+    await registrarOActualizarCliente(clienteRef, 'Cliente WhatsApp');
+    await guardarMensaje(clienteRef, 'model', mensajeTexto);
+
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `📤 *Mensaje enviado a ${tel}:*\n"${mensajeTexto}"`);
+    return;
+  }
+
+  // /ayuda o comando desconocido
   await enviarMensajeWhatsApp(
     phoneId,
     configNegocio.adminPhone,
-    `🛠️ *Comandos de Administrador*\n\n• */estado* — Ver estado del bot y pendientes\n• */pendientes* — Listar clientes esperando respuesta\n• */pausar* — Apagar el bot globalmente\n• */activar* — Encender el bot globalmente`
+    `🛠️ *Comandos de Administrador*\n\n` +
+    `• */estado* — Ver estado del bot y pendientes\n` +
+    `• */pendientes* — Listar clientes esperando respuesta\n` +
+    `• */pausar* — Apagar el bot globalmente\n` +
+    `• */activar* — Encender el bot globalmente\n` +
+    `• */prompt* — Ver el prompt actual\n` +
+    `• */prompt [texto]* — Actualizar instrucciones del bot\n` +
+    `• */reactivar [tel]* — Reactivar bot para un cliente\n` +
+    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`
   );
 }
 
