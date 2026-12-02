@@ -83,7 +83,7 @@ export default async function handler(req, res) {
           // RUTA A: PANEL DE ADMINISTRADOR POR WHATSAPP
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
-            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /prompt, /catalogo, /reactivar, /escribir, /ayuda)
+            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /leads, /prompt, /catalogo, /reactivar, /escribir, /ayuda)
             if (tipo === 'text' && entrada.textoHistorial.startsWith('/')) {
               await procesarComandoAdmin(phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
@@ -147,8 +147,11 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
           // Extraer y guardar datos de lead si Gemini los detectó, y limpiar el texto para WhatsApp
           const respuestaIA = await extraerYGuardarLead(clienteRef, respuestaCruda);
 
-          if (respuestaIA.trim().startsWith('[ESCALAR]')) {
-            const resumenProblema = respuestaIA.replace('[ESCALAR]', '').trim();
+          if (respuestaIA.includes('[ESCALAR]')) {
+            const [textoAntes, ...restoEscalar] = respuestaIA.split('[ESCALAR]');
+            const mensajeLimpioCliente = textoAntes.trim();
+            const resumenProblema = restoEscalar.join('[ESCALAR]').trim() || 'Requiere atención humana.';
+
             await ejecutarEscalacion(
               phoneId,
               configNegocio,
@@ -156,7 +159,8 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
               numeroRemitente,
               nombrePerfil,
               entrada.textoHistorial,
-              resumenProblema
+              resumenProblema,
+              mensajeLimpioCliente
             );
           } else {
             await guardarMensaje(clienteRef, 'model', respuestaIA);
@@ -449,24 +453,23 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     `🛠️ *Comandos de Administrador*\n\n` +
     `• */estado* — Ver estado del bot y pendientes\n` +
     `• */pendientes* — Listar clientes esperando respuesta\n` +
+    `• */leads* — Ver últimos prospectos calificados\n` +
     `• */pausar* — Apagar el bot globalmente\n` +
     `• */activar* — Encender el bot globalmente\n` +
     `• */prompt* — Ver o actualizar instrucciones del bot\n` +
     `• */catalogo* — Ver o actualizar planes, precios y FAQs\n` +
     `• */reactivar [tel]* — Reactivar bot para un cliente\n` +
-    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`+
-    `• */leads* — Ver últimos prospectos calificados`
-    
+    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`
   );
 }
 
 // --- LÓGICA DE ESCALACIÓN Y ADMIN ---
 
-async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroCliente, nombreCliente, ultimoMensaje, resumen) {
-  const mensajeEspera = 'Dame un momento, estoy consultando esto con el equipo para darte una respuesta exacta. Enseguida te confirmo.';
+async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroCliente, nombreCliente, ultimoMensaje, resumen, mensajePrevio = '') {
+  const mensajeParaCliente = mensajePrevio || 'Dame un momento, estoy consultando esto con el equipo para darte una respuesta exacta. Enseguida te confirmo.';
   await clienteRef.update({ botPausado: true });
-  await guardarMensaje(clienteRef, 'model', mensajeEspera);
-  await enviarMensajeWhatsApp(phoneId, numeroCliente, mensajeEspera);
+  await guardarMensaje(clienteRef, 'model', mensajeParaCliente);
+  await enviarMensajeWhatsApp(phoneId, numeroCliente, mensajeParaCliente);
 
   if (!configNegocio.adminPhone) {
     console.warn('No hay adminPhone configurado en negocios/' + phoneId);
