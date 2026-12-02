@@ -1,7 +1,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import admin from 'firebase-admin';
 
-// 1. INICIALIZAR FIREBASE ADMIN (Seguro para entorno Serverless de Vercel)
+// 1. INICIALIZAR FIREBASE ADMIN
 if (!admin.apps.length) {
   const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   admin.initializeApp({
@@ -50,22 +50,28 @@ export default async function handler(req, res) {
 
           console.log(`Recibido de ${numeroRemitente} (${nombrePerfil}): ${textoRecibido}`);
 
-          // A. Leer configuración del negocio desde Firestore
+          // A. Leer configuración global del negocio
           const configNegocio = await obtenerConfigNegocio(phoneId);
           if (!configNegocio.botActivo) {
-            console.log(`Bot pausado para el negocio ${phoneId}. No se responde.`);
+            console.log(`Bot global pausado para el negocio ${phoneId}.`);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          // B. Registrar/actualizar cliente y obtener historial reciente
+          // B. Registrar/actualizar cliente y verificar si tiene control humano activo
           const clienteRef = db.collection('clientes').doc(numeroRemitente);
-          await registrarOActualizarCliente(clienteRef, nombrePerfil);
-          const historial = await obtenerHistorial(clienteRef, 8);
+          const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil);
 
-          // C. Guardar el mensaje del usuario en Firestore
+          if (clienteData.botPausado) {
+            await guardarMensaje(clienteRef, 'user', textoRecibido);
+            console.log(`Control humano activo para ${numeroRemitente}. Mensaje guardado sin respuesta de IA.`);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
+          // C. Obtener historial reciente y guardar mensaje del usuario
+          const historial = await obtenerHistorial(clienteRef, 8);
           await guardarMensaje(clienteRef, 'user', textoRecibido);
 
-          // D. Generar respuesta con Gemini usando el prompt del negocio + historial
+          // D. Generar respuesta con Gemini
           const respuestaIA = await generarRespuestaConMemoria(
             configNegocio.systemPrompt,
             historial,
@@ -73,7 +79,7 @@ export default async function handler(req, res) {
           );
           console.log(`Respuesta de IA: ${respuestaIA}`);
 
-          // E. Guardar respuesta de la IA en Firestore y enviar por WhatsApp
+          // E. Guardar respuesta de la IA y enviar por WhatsApp
           await guardarMensaje(clienteRef, 'model', respuestaIA);
           await enviarMensajeWhatsApp(phoneId, numeroRemitente, respuestaIA);
         }
@@ -97,7 +103,6 @@ async function obtenerConfigNegocio(phoneId) {
   if (doc.exists) {
     return doc.data();
   }
-  // Configuración por defecto si aún no se crea el documento
   return {
     botActivo: true,
     systemPrompt: 'Eres un asistente virtual amigable y breve para WhatsApp.'
@@ -107,16 +112,20 @@ async function obtenerConfigNegocio(phoneId) {
 async function registrarOActualizarCliente(clienteRef, nombrePerfil) {
   const doc = await clienteRef.get();
   if (!doc.exists) {
-    await clienteRef.set({
+    const nuevoCliente = {
       nombre: nombrePerfil,
       estado: 'activo',
+      botPausado: false,
       fecha_registro: admin.firestore.FieldValue.serverTimestamp(),
       ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
-    });
+    };
+    await clienteRef.set(nuevoCliente);
+    return nuevoCliente;
   } else {
     await clienteRef.update({
       ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
     });
+    return doc.data();
   }
 }
 
@@ -127,16 +136,14 @@ async function obtenerHistorial(clienteRef, limite = 8) {
     .limit(limite)
     .get();
 
-  // Invertimos para orden cronológico y damos el formato que exige Gemini
   const historial = snapshot.docs.reverse().map(doc => {
     const data = doc.data();
     return {
-      role: data.role, // 'user' o 'model'
+      role: data.role,
       parts: [{ text: data.text }]
     };
   });
 
-  // Gemini exige que el historial comience siempre con un mensaje de 'user'
   while (historial.length > 0 && historial[0].role !== 'user') {
     historial.shift();
   }
