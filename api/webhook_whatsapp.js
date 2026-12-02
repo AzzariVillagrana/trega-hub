@@ -454,7 +454,9 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     `• */prompt* — Ver o actualizar instrucciones del bot\n` +
     `• */catalogo* — Ver o actualizar planes, precios y FAQs\n` +
     `• */reactivar [tel]* — Reactivar bot para un cliente\n` +
-    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`
+    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`+
+    `• */leads* — Ver últimos prospectos calificados`
+    
   );
 }
 
