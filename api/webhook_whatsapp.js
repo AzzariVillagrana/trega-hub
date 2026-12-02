@@ -310,6 +310,41 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     return;
   }
 
+  if (comando === '/leads') {
+    const snapshot = await db.collection('clientes')
+      .where('esLead', '==', true)
+      .get();
+
+    if (snapshot.empty) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '📭 Aún no hay leads calificados registrados.');
+      return;
+    }
+
+    const leads = snapshot.docs
+      .map(doc => ({ tel: doc.id, ...doc.data() }))
+      .sort((a, b) => (b.ultimo_contacto?.toMillis() || 0) - (a.ultimo_contacto?.toMillis() || 0))
+      .slice(0, 10);
+
+    const lista = leads.map((c, i) => {
+      const l = c.lead || {};
+      const detalles = [
+        l.negocio ? `🏪 ${l.negocio}` : null,
+        l.mesas ? `🪑 ${l.mesas} mesas` : null,
+        l.ciudad ? `📍 ${l.ciudad}` : null,
+        l.interes ? `📦 ${l.interes}` : null
+      ].filter(Boolean).join(' | ');
+
+      return `${i + 1}. *${c.nombre}* (${c.tel})\n   ${detalles || '_Sin detalles_'}`;
+    }).join('\n\n');
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `🎯 *Últimos Leads Calificados (${leads.length}):*\n\n${lista}`
+    );
+    return;
+  }
+
   if (comando === '/prompt') {
     if (!restoTexto) {
       await enviarMensajeWhatsApp(
