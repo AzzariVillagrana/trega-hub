@@ -643,6 +643,35 @@ async function guardarMensaje(clienteRef, role, text) {
   });
 }
 
+async function extraerYGuardarLead(clienteRef, textoRespuesta) {
+  const regex = /\[LEAD:(\{[\s\S]*?\})\]/g;
+  const match = regex.exec(textoRespuesta);
+
+  if (!match) return textoRespuesta;
+
+  try {
+    const datosNuevos = JSON.parse(match[1]);
+    const actualizacion = {
+      esLead: true,
+      lead_actualizado: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    for (const [clave, valor] of Object.entries(datosNuevos)) {
+      if (valor !== null && valor !== undefined && valor !== '') {
+        actualizacion[`lead.${clave}`] = valor;
+      }
+    }
+
+    await clienteRef.update(actualizacion);
+    console.log('Lead guardado/actualizado en Firestore:', datosNuevos);
+  } catch (err) {
+    console.warn('No se pudo parsear el JSON de [LEAD]:', err.message);
+  }
+
+  // Devolver el texto completamente limpio sin la etiqueta oculta
+  return textoRespuesta.replace(/\[LEAD:\{[\s\S]*?\}\]/g, '').trim();
+}
+
 // --- GENERACIÓN CON MEMORIA Y FALLBACK ---
 
 async function generarRespuestaConMemoria(systemPrompt, historial, contenidoUsuario) {
