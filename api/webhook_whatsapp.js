@@ -83,7 +83,7 @@ export default async function handler(req, res) {
           // RUTA A: PANEL DE ADMINISTRADOR POR WHATSAPP
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
-            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /ayuda)
+            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /prompt, /catalogo, /reactivar, /escribir, /ayuda)
             if (tipo === 'text' && entrada.textoHistorial.startsWith('/')) {
               await procesarComandoAdmin(phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
@@ -117,10 +117,19 @@ export default async function handler(req, res) {
           const historial = await obtenerHistorial(clienteRef, 8);
           await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
 
-          const promptConReglas = `${configNegocio.systemPrompt}
+          const bloqueConocimiento = configNegocio.baseConocimiento
+            ? `\n\nINFORMACIÓN OFICIAL DEL NEGOCIO (CATÁLOGO, PRECIOS Y FAQS):\n${configNegocio.baseConocimiento}`
+            : '';
+
+          const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}
+
+REGLAS DE RESPUESTA PARA WHATSAPP:
+- Responde usando únicamente la información oficial del negocio.
+- Sé breve, claro y usa formato limpio de WhatsApp (*negritas* y listas cortas).
+- Cierra siempre con una pregunta corta que avance la venta o resuelva el siguiente paso.
 
 REGLA ESTRICTA DE ESCALACIÓN:
-Si el cliente pide algo que NO sabes, solicita precios especiales/descuentos, requiere una aprobación, soporte técnico específico o pide hablar con un humano/administrador, NO inventes la respuesta.
+Si el cliente pide algo que NO está en la información oficial, solicita descuentos especiales, requiere aprobación, soporte técnico específico o pide hablar con un humano, NO inventes la respuesta.
 Responde ÚNICAMENTE iniciando con la etiqueta [ESCALAR] seguida de un resumen breve para el administrador.
 Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento por pago anual.`;
 
@@ -312,6 +321,25 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     return;
   }
 
+  if (comando === '/catalogo') {
+    if (!restoTexto) {
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `📦 *Catálogo / Base de conocimiento actual:*\n\n${configNegocio.baseConocimiento || '(Vacío)'}\n\n_Para actualizarlo, envía: /catalogo [toda la info de servicios y precios]_`
+      );
+      return;
+    }
+
+    await negocioRef.update({ baseConocimiento: restoTexto });
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `✅ *Catálogo actualizado en Firestore.* El bot ya está respondiendo con esta información.`
+    );
+    return;
+  }
+
   if (comando === '/reactivar') {
     const tel = limpiarTel(partes[1]);
     if (!tel || tel.length < 10) {
@@ -380,8 +408,8 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     `• */pendientes* — Listar clientes esperando respuesta\n` +
     `• */pausar* — Apagar el bot globalmente\n` +
     `• */activar* — Encender el bot globalmente\n` +
-    `• */prompt* — Ver el prompt actual\n` +
-    `• */prompt [texto]* — Actualizar instrucciones del bot\n` +
+    `• */prompt* — Ver o actualizar instrucciones del bot\n` +
+    `• */catalogo* — Ver o actualizar planes, precios y FAQs\n` +
     `• */reactivar [tel]* — Reactivar bot para un cliente\n` +
     `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`
   );
