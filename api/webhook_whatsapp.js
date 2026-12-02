@@ -6,8 +6,9 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 // Lista de modelos en orden de prioridad (si uno falla por 503/429, pasa al siguiente)
 const MODELOS_RESPALDO = [
   process.env.GEMINI_MODEL || 'gemini-flash-latest',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite'
+  'gemini-flash-lite-latest',
+  'gemini-2.0-flash',
+  'gemini-pro-latest'
 ];
 
 export default async function handler(req, res) {
