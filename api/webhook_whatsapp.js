@@ -43,23 +43,39 @@ export default async function handler(req, res) {
         const messages = value?.messages;
         const phoneId = value?.metadata?.phone_number_id || process.env.WHATSAPP_PHONE_ID;
 
-        if (messages && messages[0] && messages[0].type === 'text') {
+        if (messages && messages[0]) {
           const mensaje = messages[0];
-          const messageId = mensaje.id;
+          const tipo = mensaje.type;
+
+          // Ignorar reacciones o eventos de sistema
+          if (tipo === 'reaction' || tipo === 'system') {
+            return res.status(200).send('EVENT_RECEIVED');
+          }
 
           // CANDADO ANTI-DUPLICADOS
-          const esNuevo = await registrarMensajeUnico(messageId);
+          const esNuevo = await registrarMensajeUnico(mensaje.id);
           if (!esNuevo) {
-            console.log(`Mensaje duplicado ignorado: ${messageId}`);
+            console.log(`Mensaje duplicado ignorado: ${mensaje.id}`);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
           const numeroRemitente = normalizarNumero(mensaje.from);
           const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
-          const textoRecibido = mensaje.text.body.trim();
           const mensajeCitadoId = mensaje.context?.id || null;
 
-          console.log(`Recibido de ${numeroRemitente} (${nombrePerfil}): ${textoRecibido}`);
+          // Procesar entrada (texto, audio o imagen)
+          const entrada = await procesarEntradaMensaje(mensaje);
+
+          if (!entrada) {
+            await enviarMensajeWhatsApp(
+              phoneId,
+              numeroRemitente,
+              'Por el momento solo puedo procesar mensajes de texto, notas de voz e imágenes. ¿Me lo podrías enviar en alguno de esos formatos?'
+            );
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
+          console.log(`Recibido de ${numeroRemitente} (${tipo}): ${entrada.textoHistorial}`);
 
           const configNegocio = await obtenerConfigNegocio(phoneId);
 
@@ -68,15 +84,15 @@ export default async function handler(req, res) {
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
             // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /ayuda)
-            if (textoRecibido.startsWith('/')) {
-              await procesarComandoAdmin(phoneId, configNegocio, textoRecibido);
+            if (tipo === 'text' && entrada.textoHistorial.startsWith('/')) {
+              await procesarComandoAdmin(phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A2. Respuesta a una escalación pendiente
+            // A2. Respuesta a una escalación pendiente (soporta texto o nota de voz)
             const escalacion = await buscarEscalacionPendiente(phoneId, mensajeCitadoId);
             if (escalacion) {
-              await procesarSolucionAdmin(phoneId, configNegocio, escalacion, textoRecibido);
+              await procesarSolucionAdmin(phoneId, configNegocio, escalacion, entrada);
               return res.status(200).send('EVENT_RECEIVED');
             }
           }
@@ -93,13 +109,13 @@ export default async function handler(req, res) {
           const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil);
 
           if (clienteData.botPausado) {
-            await guardarMensaje(clienteRef, 'user', textoRecibido);
+            await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
             console.log(`Bot pausado para ${numeroRemitente} (esperando respuesta humana).`);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
           const historial = await obtenerHistorial(clienteRef, 8);
-          await guardarMensaje(clienteRef, 'user', textoRecibido);
+          await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
 
           const promptConReglas = `${configNegocio.systemPrompt}
 
@@ -111,7 +127,7 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
           const respuestaIA = await generarRespuestaConMemoria(
             promptConReglas,
             historial,
-            textoRecibido
+            entrada.partesGemini
           );
 
           if (respuestaIA.trim().startsWith('[ESCALAR]')) {
@@ -122,7 +138,7 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
               clienteRef,
               numeroRemitente,
               nombrePerfil,
-              textoRecibido,
+              entrada.textoHistorial,
               resumenProblema
             );
           } else {
@@ -141,6 +157,75 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
   }
 
   return res.status(405).json({ error: 'Método no permitido' });
+}
+
+// --- PROCESAMIENTO MULTIMODAL (TEXTO, AUDIO, IMAGEN) ---
+
+async function procesarEntradaMensaje(mensaje) {
+  if (mensaje.type === 'text') {
+    const texto = mensaje.text.body.trim();
+    return {
+      textoHistorial: texto,
+      partesGemini: texto
+    };
+  }
+
+  if (mensaje.type === 'audio') {
+    const media = await descargarMediaWhatsApp(mensaje.audio.id);
+    if (!media) return null;
+    return {
+      textoHistorial: '[Nota de voz]',
+      partesGemini: [
+        { text: 'El usuario envió esta nota de voz. Escúchala y responde directamente a lo que dice.' },
+        { inlineData: { data: media.base64, mimeType: media.mimeType } }
+      ]
+    };
+  }
+
+  if (mensaje.type === 'image') {
+    const media = await descargarMediaWhatsApp(mensaje.image.id);
+    if (!media) return null;
+    const caption = mensaje.image.caption?.trim() || '';
+    return {
+      textoHistorial: caption ? `[Imagen] ${caption}` : '[Imagen]',
+      partesGemini: [
+        { text: caption || 'El usuario envió esta imagen. Analízala y responde de forma útil.' },
+        { inlineData: { data: media.base64, mimeType: media.mimeType } }
+      ]
+    };
+  }
+
+  return null;
+}
+
+async function descargarMediaWhatsApp(mediaId) {
+  const token = process.env.WHATSAPP_TOKEN;
+
+  // 1. Obtener la URL temporal del archivo
+  const metaRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
+    headers: { 'Authorization': `Bearer ${token}` }
+  });
+  if (!metaRes.ok) {
+    console.error('Error obteniendo URL de media:', await metaRes.text());
+    return null;
+  }
+  const metaData = await metaRes.json();
+
+  // 2. Descargar el binario y convertir a base64
+  const fileRes = await fetch(metaData.url, {
+    headers: { 'Authorization': `Bearer ${token}` }
+  });
+  if (!fileRes.ok) {
+    console.error('Error descargando archivo de media:', fileRes.status);
+    return null;
+  }
+
+  const arrayBuffer = await fileRes.arrayBuffer();
+  const base64 = Buffer.from(arrayBuffer).toString('base64');
+  // Limpiar parámetros extra como "; codecs=opus" para compatibilidad con Gemini
+  const mimeType = (metaData.mime_type || 'audio/ogg').split(';')[0].trim();
+
+  return { base64, mimeType };
 }
 
 // --- COMANDOS DE ADMINISTRADOR ---
@@ -193,12 +278,11 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     await enviarMensajeWhatsApp(
       phoneId,
       configNegocio.adminPhone,
-      `📋 *Escalaciones pendientes (${docs.length}):*\n\n${lista}\n\n_Cita el mensaje de alerta o responde directo para atender la más reciente._`
+      `📋 *Escalaciones pendientes (${docs.length}):*\n\n${lista}\n\n_Cita el mensaje de alerta o responde directo (con texto o nota de voz) para atender la más reciente._`
     );
     return;
   }
 
-  // /ayuda o comando desconocido
   await enviarMensajeWhatsApp(
     phoneId,
     configNegocio.adminPhone,
@@ -219,7 +303,6 @@ async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroClie
     return;
   }
 
-  // 1. Intentar enviar con la Plantilla 24/7 (alerta_escalacion)
   let adminMessageId = await enviarPlantillaEscalacion(
     phoneId,
     configNegocio.adminPhone,
@@ -228,13 +311,12 @@ async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroClie
     resumen
   );
 
-  // 2. Respaldo: si la plantilla aún está en revisión o falta método de pago, enviar texto normal
   if (!adminMessageId) {
     const textoAdmin = `🚨 *Intervención requerida*\n\n` +
       `👤 *Cliente:* ${nombreCliente} (${numeroCliente})\n` +
       `💬 *Dijo:* "${ultimoMensaje}"\n` +
       `📋 *Contexto:* ${resumen}\n\n` +
-      `_Responde a este mensaje con la solución y yo se la redacto y envío al cliente._`;
+      `_Responde a este mensaje (con texto o nota de voz) con la solución y yo se la redacto y envío al cliente._`;
 
     adminMessageId = await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, textoAdmin);
   }
@@ -273,22 +355,27 @@ async function buscarEscalacionPendiente(phoneId, mensajeCitadoId) {
   return docs[0];
 }
 
-async function procesarSolucionAdmin(phoneId, configNegocio, escalacion, instruccionAdmin) {
+async function procesarSolucionAdmin(phoneId, configNegocio, escalacion, entradaAdmin) {
   const clienteRef = db.collection('clientes').doc(escalacion.clienteTelefono);
   const historial = await obtenerHistorial(clienteRef, 6);
 
   const promptRedaccion = `${configNegocio.systemPrompt}
 
 TAREA ACTUAL:
-El administrador humano te acaba de dar la solución para el cliente "${escalacion.clienteNombre}" sobre el tema: "${escalacion.resumen}".
-Instrucción del administrador: "${instruccionAdmin}"
-
+El administrador humano te acaba de dar la solución (por texto o nota de voz) para el cliente "${escalacion.clienteNombre}" sobre el tema: "${escalacion.resumen}".
 Redacta un mensaje natural, claro y profesional para enviarle directamente al cliente por WhatsApp transmitiendo esta solución. No menciones que eres una IA ni que hablaste con un administrador, responde como parte del equipo.`;
+
+  const contenidoInstruccion = typeof entradaAdmin.partesGemini === 'string'
+    ? `Redacta la respuesta para el cliente siguiendo esta instrucción del administrador: ${entradaAdmin.partesGemini}`
+    : [
+        { text: 'Escucha o analiza la instrucción del administrador y redacta la respuesta profesional para el cliente:' },
+        ...entradaAdmin.partesGemini.filter(p => p.inlineData)
+      ];
 
   const respuestaParaCliente = await generarRespuestaConMemoria(
     promptRedaccion,
     historial,
-    `Redacta la respuesta para el cliente siguiendo la instrucción: ${instruccionAdmin}`
+    contenidoInstruccion
   );
 
   await enviarMensajeWhatsApp(phoneId, escalacion.clienteTelefono, respuestaParaCliente);
@@ -297,7 +384,7 @@ Redacta un mensaje natural, claro y profesional para enviarle directamente al cl
 
   await db.collection('escalaciones').doc(escalacion.id).update({
     estado: 'resuelta',
-    instruccionAdmin,
+    instruccionAdmin: entradaAdmin.textoHistorial,
     respuestaEnviada: respuestaParaCliente,
     fecha_resolucion: admin.firestore.FieldValue.serverTimestamp()
   });
@@ -388,7 +475,7 @@ async function guardarMensaje(clienteRef, role, text) {
 
 // --- GENERACIÓN CON MEMORIA Y FALLBACK ---
 
-async function generarRespuestaConMemoria(systemPrompt, historial, textoUsuario) {
+async function generarRespuestaConMemoria(systemPrompt, historial, contenidoUsuario) {
   const modelosUnicos = [...new Set(MODELOS_RESPALDO)];
 
   for (const nombreModelo of modelosUnicos) {
@@ -399,7 +486,7 @@ async function generarRespuestaConMemoria(systemPrompt, historial, textoUsuario)
       });
 
       const chat = model.startChat({ history: historial });
-      const result = await chat.sendMessage(textoUsuario);
+      const result = await chat.sendMessage(contenidoUsuario);
       const texto = result.response.text();
 
       if (texto) {
@@ -423,7 +510,6 @@ function normalizarNumero(numero) {
   return numero;
 }
 
-// Limpia saltos de línea que Meta prohíbe dentro de parámetros de plantilla
 function limpiarParametroPlantilla(texto) {
   return String(texto || '-')
     .replace(/[\r\n\t]+/g, ' ')
