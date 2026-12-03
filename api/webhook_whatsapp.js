@@ -146,7 +146,7 @@ export default async function handler(req, res) {
           }
 
           const clienteRef = db.collection('clientes').doc(numeroRemitente);
-          const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil);
+          const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil, mensaje.id);
 
           // B1. Portal de Autogestión del Cliente (Botones, Listas y Flujos Guiados)
           const textoCliLower = (entrada.textoHistorial || '').trim().toLowerCase();
@@ -189,27 +189,34 @@ export default async function handler(req, res) {
             ? `\n\nINFORMACIÓN OFICIAL DEL NEGOCIO (CATÁLOGO, PRECIOS Y FAQS):\n${configNegocio.baseConocimiento}`
             : '';
 
-          const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}
+          const dpActual = clienteData.datosPrimarios || {};
+          const faltantes = ['nombreContacto', 'negocio', 'giro', 'ciudad', 'contactoPrevio']
+            .filter(k => dpActual[k] === undefined || dpActual[k] === null || dpActual[k] === '');
+
+          const bloqueEstadoCRM = `\n\nESTADO ACTUAL DEL CLIENTE EN BASE DE DATOS:
+- Datos YA guardados: ${JSON.stringify(dpActual)}
+- Datos que FALTAN por recabar: ${faltantes.length > 0 ? faltantes.join(', ') : 'NINGUNO (Perfil completo)'}`;
+
+          const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}${bloqueEstadoCRM}
 
 FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
-1. PERFILAMIENTO (DATOS PRIMARIOS): Antes de cotizar o cerrar, recaba de forma natural: nombre del contacto, nombre del negocio, giro (ej. mariscos, cafetería) y ciudad.
-2. FILTRO DE CONTACTO PREVIO: Una vez que tengas sus datos básicos, pregúntale directamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
-   - SI DICE QUE SÍ: No des precios regulares. Responde amablemente que vas a validar su acuerdo preferencial y usa [ESCALAR] con sus datos para que Azzari indique la tarifa acordada.
-   - SI DICE QUE NO: Presenta la tarifa regular de la información oficial, las condiciones del servicio y tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
-3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar, activar o gestionar su cuenta, NO lo escales. Dale una respuesta breve y entusiasta y agrega EXACTAMENTE al final la etiqueta [ABRIR_PORTAL].
+1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural y conversacional (nunca mandes listas numeradas pidiendo 3 o 4 datos a la vez). Nunca vuelvas a pedir un dato que ya esté en "Datos YA guardados".
+2. FILTRO DE CONTACTO PREVIO: Cuando ya tengas nombreContacto, negocio, giro y ciudad, pregunta únicamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
+   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y usa [ESCALAR] con sus datos.
+   - SI DICE QUE NO: Presenta la tarifa regular de la información oficial y tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
+3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, NO lo escales. Responde breve indicando que toque el botón de abajo (NUNCA digas "haz clic en el enlace") y agrega EXACTAMENTE al final: [ABRIR_PORTAL]
 
-REGLAS DE FORMATO:
-- Usa únicamente la información oficial del negocio.
-- Sé breve, claro y usa formato limpio de WhatsApp (*negritas* y listas cortas).
+REGLAS DE FORMATO WHATSAPP:
+- Usa SOLO un asterisco para negritas (*texto*). NUNCA uses doble asterisco (**).
+- Sé breve y directo.
 
-EXTRACCIÓN AUTOMÁTICA DE DATOS (OCULTO PARA EL CLIENTE):
-Si en este mensaje el cliente menciona alguno de estos datos, agrega EXACTAMENTE al final una etiqueta JSON con SOLO los campos nuevos detectados:
-[LEAD:{"nombreContacto":"Carlos","negocio":"Mariscos El Puerto","giro":"Mariscos","ciudad":"Tepic","mesas":18,"interes":"Paquete Restaurante","contactoPrevio":false}]
-(No inventes campos. Si no dio datos nuevos, no agregues la etiqueta).
+OBLIGATORIO — GUARDADO EN BASE DE DATOS (OCULTO PARA EL CLIENTE):
+Si en el último mensaje del cliente hay CUALQUIER dato nuevo (nombreContacto, negocio, giro, ciudad, mesas, interes o contactoPrevio como true/false), DEBES agregar EXACTAMENTE al final de tu respuesta esta etiqueta en una sola línea:
+[LEAD:{"negocio":"El Ostionero"}]
+(Incluye SOLO los campos nuevos detectados en este mensaje).
 
 REGLA ESTRICTA DE ESCALACIÓN:
-Usa [ESCALAR] únicamente si: (a) el cliente confirma que ya acordó una tarifa especial con Azzari, (b) pide descuentos especiales o más de 20 mesas, o (c) requiere soporte técnico complejo.
-Ejemplo: [ESCALAR] El cliente Carlos de Mariscos El Puerto (Tepic) indica que ya acordó una tarifa especial contigo.`;
+Usa [ESCALAR] únicamente si: (a) confirma que ya acordó tarifa especial con Azzari, (b) pide descuentos o más de 20 mesas, o (c) soporte técnico complejo.`;
 
           const respuestaCruda = await generarRespuestaConMemoria(
             promptConReglas,
@@ -217,7 +224,15 @@ Ejemplo: [ESCALAR] El cliente Carlos de Mariscos El Puerto (Tepic) indica que ya
             entrada.partesGemini
           );
 
+          // Guardar datos detectados inmediatamente en Firestore
           const respuestaIA = await extraerYGuardarLead(clienteRef, respuestaCruda);
+
+          // CANDADO ANTI-RÁFAGAS: Si el cliente mandó otro mensaje mientras Gemini pensaba, cancelar este envío viejo
+          const docReciente = await clienteRef.get();
+          if (docReciente.data()?.ultimoMsgId !== mensaje.id) {
+            console.log(`Respuesta obsoleta descartada para ${numeroRemitente} (llegó un mensaje más reciente).`);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
 
           if (respuestaIA.includes('[ESCALAR]')) {
             const [textoAntes, ...restoEscalar] = respuestaIA.split('[ESCALAR]');
@@ -244,7 +259,9 @@ Ejemplo: [ESCALAR] El cliente Carlos de Mariscos El Puerto (Tepic) indica que ya
             }
 
             if (abrirPortal) {
-              await enviarMenuCliente(phoneId, numeroRemitente, clienteData);
+              // Recargar datos frescos de Firestore antes de abrir el portal
+              const clienteFresco = (await clienteRef.get()).data();
+              await enviarMenuCliente(phoneId, numeroRemitente, clienteFresco);
             }
           }
         }
@@ -424,21 +441,25 @@ async function obtenerConfigNegocio(phoneId) {
   return { botActivo: true, systemPrompt: 'Eres un asistente virtual amigable y breve para WhatsApp.' };
 }
 
-async function registrarOActualizarCliente(clienteRef, nombrePerfil) {
+async function registrarOActualizarCliente(clienteRef, nombrePerfil, mensajeId) {
   const doc = await clienteRef.get();
   if (!doc.exists) {
     const nuevoCliente = {
       nombre: nombrePerfil,
       estado: 'activo',
       botPausado: false,
+      ultimoMsgId: mensajeId,
       fecha_registro: admin.firestore.FieldValue.serverTimestamp(),
       ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
     };
     await clienteRef.set(nuevoCliente);
     return nuevoCliente;
   } else {
-    await clienteRef.update({ ultimo_contacto: admin.firestore.FieldValue.serverTimestamp() });
-    return doc.data();
+    await clienteRef.update({
+      ultimoMsgId: mensajeId,
+      ultimo_contacto: admin.firestore.FieldValue.serverTimestamp()
+    });
+    return { ...doc.data(), ultimoMsgId: mensajeId };
   }
 }
 
