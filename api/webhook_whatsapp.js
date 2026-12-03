@@ -191,24 +191,25 @@ export default async function handler(req, res) {
 
           const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}
 
-REGLAS DE RESPUESTA PARA WHATSAPP:
-- Responde usando únicamente la información oficial del negocio.
+FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
+1. PERFILAMIENTO (DATOS PRIMARIOS): Antes de cotizar o cerrar, recaba de forma natural: nombre del contacto, nombre del negocio, giro (ej. mariscos, cafetería) y ciudad.
+2. FILTRO DE CONTACTO PREVIO: Una vez que tengas sus datos básicos, pregúntale directamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
+   - SI DICE QUE SÍ: No des precios regulares. Responde amablemente que vas a validar su acuerdo preferencial y usa [ESCALAR] con sus datos para que Azzari indique la tarifa acordada.
+   - SI DICE QUE NO: Presenta la tarifa regular de la información oficial, las condiciones del servicio y tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
+3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar, activar o gestionar su cuenta, NO lo escales. Dale una respuesta breve y entusiasta y agrega EXACTAMENTE al final la etiqueta [ABRIR_PORTAL].
+
+REGLAS DE FORMATO:
+- Usa únicamente la información oficial del negocio.
 - Sé breve, claro y usa formato limpio de WhatsApp (*negritas* y listas cortas).
-- Cierra siempre con una pregunta corta que avance la venta o resuelva el siguiente paso.
 
 EXTRACCIÓN AUTOMÁTICA DE DATOS (OCULTO PARA EL CLIENTE):
-Si en este mensaje el cliente menciona alguno de estos datos: nombre de su negocio/restaurante, cantidad de mesas, ciudad o paquete de interés, agrega EXACTAMENTE al final de tu respuesta una etiqueta JSON con SOLO los campos nuevos que detectaste:
-[LEAD:{"negocio":"Nombre","mesas":15,"ciudad":"Tepic","interes":"Paquete Restaurante"}]
-(No inventes campos que el cliente no haya dicho. Si no dio datos nuevos, no agregues la etiqueta).
-
-CONTRATACIÓN Y AUTOGESTIÓN AUTOMÁTICA:
-Si el cliente expresa que quiere contratar, comprar, pagar, activar su servicio, modificar su cuenta o cancelar, NO lo escales al administrador ni le pidas datos bancarios.
-Dale una respuesta corta y entusiasta, y agrega EXACTAMENTE al final la etiqueta [ABRIR_PORTAL] para que el sistema le muestre los botones de contratación automática.
+Si en este mensaje el cliente menciona alguno de estos datos, agrega EXACTAMENTE al final una etiqueta JSON con SOLO los campos nuevos detectados:
+[LEAD:{"nombreContacto":"Carlos","negocio":"Mariscos El Puerto","giro":"Mariscos","ciudad":"Tepic","mesas":18,"interes":"Paquete Restaurante","contactoPrevio":false}]
+(No inventes campos. Si no dio datos nuevos, no agregues la etiqueta).
 
 REGLA ESTRICTA DE ESCALACIÓN:
-Si el cliente pide algo que NO está en la información oficial, solicita descuentos especiales, más de 20 mesas, requiere aprobación, soporte técnico específico o pide hablar con un humano, NO inventes la respuesta.
-Responde iniciando con la etiqueta [ESCALAR] seguida de un resumen breve para el administrador (puedes incluir la etiqueta [LEAD:{...}] al final si también dio datos).
-Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento por pago anual.`;
+Usa [ESCALAR] únicamente si: (a) el cliente confirma que ya acordó una tarifa especial con Azzari, (b) pide descuentos especiales o más de 20 mesas, o (c) requiere soporte técnico complejo.
+Ejemplo: [ESCALAR] El cliente Carlos de Mariscos El Puerto (Tepic) indica que ya acordó una tarifa especial contigo.`;
 
           const respuestaCruda = await generarRespuestaConMemoria(
             promptConReglas,
