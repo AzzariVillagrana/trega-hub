@@ -37,7 +37,6 @@ const MODELOS_RESPALDO = [
 ];
 
 export default async function handler(req, res) {
-  // VALIDACIÓN DEL WEBHOOK (GET)
   if (req.method === 'GET') {
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
@@ -49,7 +48,6 @@ export default async function handler(req, res) {
     return res.status(403).json({ error: 'Token incorrecto' });
   }
 
-  // RECEPCIÓN DE MENSAJES (POST)
   if (req.method === 'POST') {
     try {
       const body = req.body;
@@ -99,40 +97,28 @@ export default async function handler(req, res) {
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
             const textoLower = (entrada.textoHistorial || '').trim().toLowerCase();
 
-            // A1. Toque en botón o lista del menú jerárquico
             if (tipo === 'interactive' && entrada.opcionId) {
               await procesarOpcionMenuAdmin(db, admin, phoneId, configNegocio, entrada.opcionId);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A2. Abrir menú principal
-            if (tipo === 'text' && ['menu', 'menú', '/menu', '/menú', 'panel', '/ayuda'].includes(textoLower)) {
+            if (tipo === 'text' && ['menu', 'menú', '/menu', '/menú', 'panel', '/ayuda', 'cancelar', '/cancelar'].includes(textoLower)) {
               await db.collection('negocios').doc(phoneId).update({ adminState: null });
               await enviarMenuPrincipal(phoneId, configNegocio);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A3. Cancelar flujo guiado
-            if (tipo === 'text' && ['cancelar', '/cancelar'].includes(textoLower)) {
-              await db.collection('negocios').doc(phoneId).update({ adminState: null });
-              await enviarMenuPrincipal(phoneId, configNegocio);
-              return res.status(200).send('EVENT_RECEIVED');
-            }
-
-            // A4. Respuesta a un paso guiado activo
             if (configNegocio.adminState && tipo === 'text') {
               await procesarPasoGuiadoAdmin(db, admin, phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A5. Respuesta a una escalación pendiente (texto o nota de voz)
             const escalacion = await buscarEscalacionPendiente(phoneId, mensajeCitadoId);
             if (escalacion) {
               await procesarSolucionAdmin(phoneId, configNegocio, escalacion, entrada);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A6. Si el admin escribe cualquier otra cosa sin escalaciones pendientes, abrir el panel
             await enviarMenuPrincipal(phoneId, configNegocio);
             return res.status(200).send('EVENT_RECEIVED');
           }
@@ -148,7 +134,7 @@ export default async function handler(req, res) {
           const clienteRef = db.collection('clientes').doc(numeroRemitente);
           const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil, mensaje.id);
 
-          // B1. Portal de Autogestión del Cliente (Botones, Listas y Flujos Guiados)
+          // B1. Portal de Autogestión del Cliente
           const textoCliLower = (entrada.textoHistorial || '').trim().toLowerCase();
 
           if (tipo === 'interactive' && entrada.opcionId && entrada.opcionId.startsWith('c_')) {
@@ -200,45 +186,60 @@ export default async function handler(req, res) {
           const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}${bloqueEstadoCRM}
 
 FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
-1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural y conversacional (nunca mandes listas numeradas pidiendo 3 o 4 datos a la vez). Nunca vuelvas a pedir un dato que ya esté en "Datos YA guardados".
+1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural y conversacional. Nunca vuelvas a pedir un dato que ya esté en "Datos YA guardados".
 2. FILTRO DE CONTACTO PREVIO: Cuando ya tengas nombreContacto, negocio, giro y ciudad, pregunta únicamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
-   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y usa [ESCALAR] con sus datos.
-   - SI DICE QUE NO: Presenta la tarifa regular de la información oficial y tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
-3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, NO lo escales. Responde breve indicando que toque el botón de abajo (NUNCA digas "haz clic en el enlace") y agrega EXACTAMENTE al final: [ABRIR_PORTAL]
+   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
+   - SI DICE QUE NO: Presenta la tarifa regular y precios exactos de la información oficial junto con los tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
+3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace").
 
 REGLAS DE FORMATO WHATSAPP:
 - Usa SOLO un asterisco para negritas (*texto*). NUNCA uses doble asterisco (**).
 - Sé breve y directo.
 
-OBLIGATORIO — GUARDADO EN BASE DE DATOS (OCULTO PARA EL CLIENTE):
-Si en el último mensaje del cliente hay CUALQUIER dato nuevo (nombreContacto, negocio, giro, ciudad, mesas, interes o contactoPrevio como true/false), DEBES agregar EXACTAMENTE al final de tu respuesta esta etiqueta en una sola línea:
-[LEAD:{"negocio":"El Ostionero"}]
-(Incluye SOLO los campos nuevos detectados en este mensaje).
-
-REGLA ESTRICTA DE ESCALACIÓN:
-Usa [ESCALAR] únicamente si: (a) confirma que ya acordó tarifa especial con Azzari, (b) pide descuentos o más de 20 mesas, o (c) soporte técnico complejo.`;
+FORMATO DE SALIDA OBLIGATORIO (JSON ESTRICTO):
+Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
+{
+  "respuesta": "Tu mensaje limpio para el cliente por WhatsApp",
+  "datosNuevos": {
+    "nombreContacto": null,
+    "negocio": null,
+    "giro": null,
+    "ciudad": null,
+    "mesas": null,
+    "interes": null,
+    "contactoPrevio": null
+  },
+  "accion": "NINGUNA",
+  "resumenEscalar": ""
+}
+Reglas del JSON:
+- En "datosNuevos", llena SOLO los campos que el cliente proporcionó en su último mensaje (deja los demás en null). Para "contactoPrevio" usa true o false solo si respondió esa pregunta.
+- "accion" solo puede ser: "NINGUNA", "ABRIR_PORTAL" o "ESCALAR".
+- Usa "ESCALAR" únicamente si ya acordó tarifa especial con Azzari, pide descuentos especiales, más de 20 mesas o soporte complejo.`;
 
           const respuestaCruda = await generarRespuestaConMemoria(
             promptConReglas,
             historial,
-            entrada.partesGemini
+            entrada.partesGemini,
+            true // Modo JSON estricto activado
           );
 
-          // Guardar datos detectados inmediatamente en Firestore
-          const respuestaIA = await extraerYGuardarLead(clienteRef, respuestaCruda);
+          const parsed = parsearRespuestaIA(respuestaCruda);
 
-          // CANDADO ANTI-RÁFAGAS: Si el cliente mandó otro mensaje mientras Gemini pensaba, cancelar este envío viejo
+          // 1. Guardar SIEMPRE los datos nuevos detectados en Firestore
+          if (parsed.datosNuevos && Object.keys(parsed.datosNuevos).length > 0) {
+            await guardarDatosLead(clienteRef, parsed.datosNuevos);
+          }
+
+          // 2. CANDADO ANTI-RÁFAGAS
           const docReciente = await clienteRef.get();
           if (docReciente.data()?.ultimoMsgId !== mensaje.id) {
-            console.log(`Respuesta obsoleta descartada para ${numeroRemitente} (llegó un mensaje más reciente).`);
+            console.log(`Respuesta obsoleta descartada para ${numeroRemitente}.`);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          if (respuestaIA.includes('[ESCALAR]')) {
-            const [textoAntes, ...restoEscalar] = respuestaIA.split('[ESCALAR]');
-            const mensajeLimpioCliente = textoAntes.trim();
-            const resumenProblema = restoEscalar.join('[ESCALAR]').trim() || 'Requiere atención humana.';
-
+          // 3. Ejecutar acción correspondiente
+          if (parsed.accion === 'ESCALAR') {
             await ejecutarEscalacion(
               phoneId,
               configNegocio,
@@ -246,20 +247,16 @@ Usa [ESCALAR] únicamente si: (a) confirma que ya acordó tarifa especial con Az
               numeroRemitente,
               nombrePerfil,
               entrada.textoHistorial,
-              resumenProblema,
-              mensajeLimpioCliente
+              parsed.resumenEscalar || 'Requiere atención humana.',
+              parsed.respuesta
             );
           } else {
-            const abrirPortal = respuestaIA.includes('[ABRIR_PORTAL]');
-            const textoFinal = respuestaIA.replace(/\[ABRIR_PORTAL\]/g, '').trim();
-
-            if (textoFinal) {
-              await guardarMensaje(clienteRef, 'model', textoFinal);
-              await enviarMensajeWhatsApp(phoneId, numeroRemitente, textoFinal);
+            if (parsed.respuesta) {
+              await guardarMensaje(clienteRef, 'model', parsed.respuesta);
+              await enviarMensajeWhatsApp(phoneId, numeroRemitente, parsed.respuesta);
             }
 
-            if (abrirPortal) {
-              // Recargar datos frescos de Firestore antes de abrir el portal
+            if (parsed.accion === 'ABRIR_PORTAL') {
               const clienteFresco = (await clienteRef.get()).data();
               await enviarMenuCliente(phoneId, numeroRemitente, clienteFresco);
             }
@@ -276,6 +273,65 @@ Usa [ESCALAR] únicamente si: (a) confirma que ya acordó tarifa especial con Az
   }
 
   return res.status(405).json({ error: 'Método no permitido' });
+}
+
+// --- PARSEO Y GUARDADO ESTRUCTURADO ---
+
+function parsearRespuestaIA(textoCrudo) {
+  try {
+    const limpio = String(textoCrudo || '')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    const obj = JSON.parse(limpio);
+    return {
+      respuesta: obj.respuesta || '',
+      datosNuevos: obj.datosNuevos || {},
+      accion: obj.accion || 'NINGUNA',
+      resumenEscalar: obj.resumenEscalar || ''
+    };
+  } catch (err) {
+    console.warn('Fallback: Gemini no devolvió JSON válido:', err.message);
+    return {
+      respuesta: String(textoCrudo || '').trim(),
+      datosNuevos: {},
+      accion: 'NINGUNA',
+      resumenEscalar: ''
+    };
+  }
+}
+
+async function guardarDatosLead(clienteRef, datosNuevos) {
+  const camposPrimarios = ['nombreContacto', 'negocio', 'giro', 'ciudad', 'correo', 'direccion', 'contactoPrevio'];
+  const leadUpdate = {};
+  const primariosUpdate = {};
+  let hayDatos = false;
+
+  for (const [clave, valor] of Object.entries(datosNuevos)) {
+    if (valor !== null && valor !== undefined && valor !== '') {
+      leadUpdate[clave] = valor;
+      if (camposPrimarios.includes(clave)) {
+        primariosUpdate[clave] = valor;
+      }
+      hayDatos = true;
+    }
+  }
+
+  if (!hayDatos) return;
+
+  const payload = {
+    esLead: true,
+    lead_actualizado: admin.firestore.FieldValue.serverTimestamp(),
+    lead: leadUpdate
+  };
+
+  if (Object.keys(primariosUpdate).length > 0) {
+    payload.datosPrimarios = primariosUpdate;
+  }
+
+  await clienteRef.set(payload, { merge: true });
+  console.log('Datos primarios/lead guardados en Firestore:', leadUpdate);
 }
 
 // --- PROCESAMIENTO MULTIMODAL ---
@@ -400,7 +456,7 @@ Redacta un mensaje natural, claro y profesional para enviarle directamente al cl
         ...entradaAdmin.partesGemini.filter(p => p.inlineData)
       ];
 
-  const respuestaParaCliente = await generarRespuestaConMemoria(promptRedaccion, historial, contenidoInstruccion);
+  const respuestaParaCliente = await generarRespuestaConMemoria(promptRedaccion, historial, contenidoInstruccion, false);
 
   await enviarMensajeWhatsApp(phoneId, escalacion.clienteTelefono, respuestaParaCliente);
   await guardarMensaje(clienteRef, 'model', respuestaParaCliente);
@@ -481,42 +537,23 @@ async function guardarMensaje(clienteRef, role, text) {
   });
 }
 
-async function extraerYGuardarLead(clienteRef, textoRespuesta) {
-  const regex = /\[LEAD:(\{[\s\S]*?\})\]/g;
-  const match = regex.exec(textoRespuesta);
-  if (!match) return textoRespuesta;
-
-  try {
-    const datosNuevos = JSON.parse(match[1]);
-    const actualizacion = {
-      esLead: true,
-      lead_actualizado: admin.firestore.FieldValue.serverTimestamp()
-    };
-
-    const camposPrimarios = ['nombreContacto', 'negocio', 'giro', 'ciudad', 'correo', 'direccion', 'contactoPrevio'];
-
-    for (const [clave, valor] of Object.entries(datosNuevos)) {
-      if (valor !== null && valor !== undefined && valor !== '') {
-        actualizacion[`lead.${clave}`] = valor;
-        if (camposPrimarios.includes(clave)) {
-          actualizacion[`datosPrimarios.${clave}`] = valor;
-        }
-      }
-    }
-    await clienteRef.update(actualizacion);
-  } catch (err) {
-    console.warn('No se pudo parsear [LEAD]:', err.message);
-  }
-
-  return textoRespuesta.replace(/\[LEAD:\{[\s\S]*?\}\]/g, '').trim();
-}
-
-async function generarRespuestaConMemoria(systemPrompt, historial, contenidoUsuario) {
+async function generarRespuestaConMemoria(systemPrompt, historial, contenidoUsuario, usarJson = false) {
   const modelosUnicos = [...new Set(MODELOS_RESPALDO)];
 
   for (const nombreModelo of modelosUnicos) {
     try {
-      const model = genAI.getGenerativeModel({ model: nombreModelo, systemInstruction: systemPrompt });
+      const configModelo = {
+        model: nombreModelo,
+        systemInstruction: systemPrompt
+      };
+
+      if (usarJson) {
+        configModelo.generationConfig = {
+          responseMimeType: 'application/json'
+        };
+      }
+
+      const model = genAI.getGenerativeModel(configModelo);
       const chat = model.startChat({ history: historial });
       const result = await chat.sendMessage(contenidoUsuario);
       const texto = result.response.text();
@@ -526,5 +563,7 @@ async function generarRespuestaConMemoria(systemPrompt, historial, contenidoUsua
     }
   }
 
-  return 'Hola, en este momento tengo mucha demanda en el sistema. ¿Podrías repetirme tu mensaje en un par de minutos?';
+  return usarJson
+    ? JSON.stringify({ respuesta: 'Hola, en este momento tengo mucha demanda en el sistema. ¿Podrías repetirme tu mensaje en un par de minutos?', datosNuevos: {}, accion: 'NINGUNA', resumenEscalar: '' })
+    : 'Hola, en este momento tengo mucha demanda en el sistema. ¿Podrías repetirme tu mensaje en un par de minutos?';
 }
