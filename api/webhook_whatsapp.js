@@ -168,6 +168,17 @@ export default async function handler(req, res) {
             return res.status(200).send('EVENT_RECEIVED');
           }
 
+          // B2. Control de expediente postventa (contrato activo + recepción de logo)
+          const contratoActual = clienteData.servicios?.menu_nfc || clienteData.contrato || null;
+          const estadoContrato = contratoActual ? contratoActual.estado : 'sin_contrato';
+
+          if (tipo === 'image' && estadoContrato === 'activo' && contratoActual?.datosSecundarios?.logoRecibido === false) {
+            await clienteRef.update({
+              'servicios.menu_nfc.datosSecundarios.logoRecibido': true,
+              'contrato.datosSecundarios.logoRecibido': true
+            });
+          }
+
           const historial = await obtenerHistorial(clienteRef, 8);
           await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
 
@@ -181,7 +192,9 @@ export default async function handler(req, res) {
 
           const bloqueEstadoCRM = `\n\nESTADO ACTUAL DEL CLIENTE EN BASE DE DATOS:
 - Datos YA guardados: ${JSON.stringify(dpActual)}
-- Datos que FALTAN por recabar: ${faltantes.length > 0 ? faltantes.join(', ') : 'NINGUNO (Perfil completo)'}`;
+- Datos que FALTAN por recabar: ${faltantes.length > 0 ? faltantes.join(', ') : 'NINGUNO (Perfil completo)'}
+- Estado del contrato actual: ${estadoContrato}
+(IMPORTANTE: Si el estado del contrato es "activo", el cliente YA PAGÓ. NUNCA le pidas que contrate o pague de nuevo ni uses ABRIR_PORTAL al recibir su logo o menú; solo agradece, confirma que quedó registrado en su expediente y recuérdale que puede escribir "mi cuenta" para gestionar su servicio).`;
 
           const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}${bloqueEstadoCRM}
 
@@ -190,7 +203,7 @@ FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
 2. FILTRO DE CONTACTO PREVIO: Cuando ya tengas nombreContacto, negocio, giro y ciudad, pregunta únicamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
   - SI DICE QUE NO: Presenta la tarifa regular y precios exactos de la información oficial junto con los tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
-3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace" ni incluyas etiquetas entre corchetes).
+3. CIERRE AUTOMÁTICO: Si el cliente aún NO tiene contrato activo y acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace" ni incluyas etiquetas entre corchetes).
 
 REGLAS DE FORMATO WHATSAPP:
 - Usa SOLO un asterisco para negritas (*texto*). NUNCA uses doble asterisco (**).
