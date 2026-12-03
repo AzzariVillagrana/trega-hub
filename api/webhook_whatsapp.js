@@ -156,7 +156,15 @@ export default async function handler(req, res) {
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          if (tipo === 'text' && (['mi cuenta', 'contratar', 'portal', 'gestionar', 'menu', 'menú'].includes(textoCliLower) || textoCliLower.includes('quiero contratar'))) {
+          if (
+            tipo === 'text' &&
+            (['mi cuenta', 'contratar', 'portal', 'gestionar', 'menu', 'menú'].includes(textoCliLower) ||
+              textoCliLower.includes('quiero contratar'))
+          ) {
+            await clienteRef.update({ clientState: null });
+            await enviarMenuCliente(phoneId, numeroRemitente, clienteData);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
 
           if (clienteData.clientState && tipo === 'text') {
             if (['cancelar', '/cancelar'].includes(textoCliLower)) {
@@ -193,10 +201,14 @@ Si en este mensaje el cliente menciona alguno de estos datos: nombre de su negoc
 [LEAD:{"negocio":"Nombre","mesas":15,"ciudad":"Tepic","interes":"Paquete Restaurante"}]
 (No inventes campos que el cliente no haya dicho. Si no dio datos nuevos, no agregues la etiqueta).
 
-REGLA ESTRICTA DE ESCALACIÓN:
 CONTRATACIÓN Y AUTOGESTIÓN AUTOMÁTICA:
 Si el cliente expresa que quiere contratar, comprar, pagar, activar su servicio, modificar su cuenta o cancelar, NO lo escales al administrador ni le pidas datos bancarios.
 Dale una respuesta corta y entusiasta, y agrega EXACTAMENTE al final la etiqueta [ABRIR_PORTAL] para que el sistema le muestre los botones de contratación automática.
+
+REGLA ESTRICTA DE ESCALACIÓN:
+Si el cliente pide algo que NO está en la información oficial, solicita descuentos especiales, más de 20 mesas, requiere aprobación, soporte técnico específico o pide hablar con un humano, NO inventes la respuesta.
+Responde iniciando con la etiqueta [ESCALAR] seguida de un resumen breve para el administrador (puedes incluir la etiqueta [LEAD:{...}] al final si también dio datos).
+Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento por pago anual.`;
 
           const respuestaCruda = await generarRespuestaConMemoria(
             promptConReglas,
@@ -221,7 +233,7 @@ Dale una respuesta corta y entusiasta, y agrega EXACTAMENTE al final la etiqueta
               resumenProblema,
               mensajeLimpioCliente
             );
-            } else {
+          } else {
             const abrirPortal = respuestaIA.includes('[ABRIR_PORTAL]');
             const textoFinal = respuestaIA.replace(/\[ABRIR_PORTAL\]/g, '').trim();
 
@@ -234,7 +246,6 @@ Dale una respuesta corta y entusiasta, y agrega EXACTAMENTE al final la etiqueta
               await enviarMenuCliente(phoneId, numeroRemitente, clienteData);
             }
           }
-
         }
       }
 
