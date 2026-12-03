@@ -152,8 +152,8 @@ export default async function handler(req, res) {
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          if (clienteData.clientState && tipo === 'text') {
-            if (['cancelar', '/cancelar'].includes(textoCliLower)) {
+          if (clienteData.clientState && (tipo === 'text' || tipo === 'image')) {
+            if (tipo === 'text' && ['cancelar', '/cancelar'].includes(textoCliLower)) {
               await clienteRef.update({ clientState: null });
               await enviarMensajeWhatsApp(phoneId, numeroRemitente, '❌ Operación cancelada. Escribe *mi cuenta* cuando quieras volver.');
               return res.status(200).send('EVENT_RECEIVED');
@@ -188,9 +188,9 @@ export default async function handler(req, res) {
 FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
 1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural y conversacional. Nunca vuelvas a pedir un dato que ya esté en "Datos YA guardados".
 2. FILTRO DE CONTACTO PREVIO: Cuando ya tengas nombreContacto, negocio, giro y ciudad, pregunta únicamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
-   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
-   - SI DICE QUE NO: Presenta la tarifa regular y precios exactos de la información oficial junto con los tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
-3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace").
+  - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
+  - SI DICE QUE NO: Presenta la tarifa regular y precios exactos de la información oficial junto con los tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
+3. CIERRE AUTOMÁTICO: Si el cliente acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace" ni incluyas etiquetas entre corchetes).
 
 REGLAS DE FORMATO WHATSAPP:
 - Usa SOLO un asterisco para negritas (*texto*). NUNCA uses doble asterisco (**).
@@ -285,8 +285,15 @@ function parsearRespuestaIA(textoCrudo) {
       .replace(/```$/i, '')
       .trim();
     const obj = JSON.parse(limpio);
+
+    const respuestaLimpia = String(obj.respuesta || '')
+      .replace(/\[ABRIR_PORTAL\]/g, '')
+      .replace(/\[ESCALAR\]/g, '')
+      .replace(/\[LEAD:\{[\s\S]*?\}\]/g, '')
+      .trim();
+
     return {
-      respuesta: obj.respuesta || '',
+      respuesta: respuestaLimpia,
       datosNuevos: obj.datosNuevos || {},
       accion: obj.accion || 'NINGUNA',
       resumenEscalar: obj.resumenEscalar || ''
@@ -294,7 +301,11 @@ function parsearRespuestaIA(textoCrudo) {
   } catch (err) {
     console.warn('Fallback: Gemini no devolvió JSON válido:', err.message);
     return {
-      respuesta: String(textoCrudo || '').trim(),
+      respuesta: String(textoCrudo || '')
+        .replace(/\[ABRIR_PORTAL\]/g, '')
+        .replace(/\[ESCALAR\]/g, '')
+        .replace(/\[LEAD:\{[\s\S]*?\}\]/g, '')
+        .trim(),
       datosNuevos: {},
       accion: 'NINGUNA',
       resumenEscalar: ''
