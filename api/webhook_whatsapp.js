@@ -446,6 +446,194 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     return;
   }
 
+  // --- CONTROLADOR DE HARDWARE NFC ---
+
+  if (comando === '/nfc_crear') {
+    const cantidad = Math.min(Math.max(parseInt(partes[1], 10) || 5, 1), 50);
+    const snap = await db.collection('inventario_nfc').get();
+
+    // Calcular el siguiente número secuencial (0001, 0002...)
+    let maxNum = 0;
+    snap.docs.forEach(d => {
+      const n = parseInt(d.id, 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    });
+
+    const batch = db.batch();
+    const creados = [];
+
+    for (let i = 1; i <= cantidad; i++) {
+      const tagId = String(maxNum + i).padStart(4, '0');
+      const ref = db.collection('inventario_nfc').doc(tagId);
+      batch.set(ref, {
+        estado: 'disponible',
+        clienteTelefono: null,
+        negocioNombre: null,
+        urlDestino: null,
+        escaneos: 0,
+        creado_en: admin.firestore.FieldValue.serverTimestamp()
+      });
+      creados.push(tagId);
+    }
+
+    await batch.commit();
+    const primero = creados[0];
+    const ultimo = creados[creados.length - 1];
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `🏷️ *${cantidad} tags NFC creados en inventario*\n\n• Rango: *#${primero}* al *#${ultimo}*\n• Enlace ejemplo: https://trega.app/t/${primero}\n\n_Usa /nfc_asignar [tel] [cantidad] [url] para vincularlos a un cliente._`
+    );
+    return;
+  }
+
+  if (comando === '/nfc_estado') {
+    const snap = await db.collection('inventario_nfc').get();
+    let disponibles = 0, asignados = 0, suspendidos = 0, escaneos = 0;
+
+    snap.docs.forEach(d => {
+      const data = d.data();
+      if (data.estado === 'disponible') disponibles++;
+      else if (data.estado === 'asignado') asignados++;
+      else if (data.estado === 'suspendido') suspendidos++;
+      escaneos += (data.escaneos || 0);
+    });
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `📦 *Inventario NFC Trega*\n\n• Total registrados: *${snap.size}*\n• 🟢 Disponibles: *${disponibles}*\n• 🔵 Asignados: *${asignados}*\n• 🔴 Suspendidos: *${suspendidos}*\n• 📱 Escaneos totales: *${escaneos}*`
+    );
+    return;
+  }
+
+  if (comando === '/nfc_asignar') {
+    const tel = limpiarTel(partes[1]);
+    const cantidad = parseInt(partes[2], 10);
+    let urlDestino = partes[3];
+
+    if (!tel || tel.length < 10 || !cantidad || cantidad < 1 || !urlDestino) {
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        '⚠️ Uso correcto:\n*/nfc_asignar 3111540538 3 https://ejemplo.com/menu*'
+      );
+      return;
+    }
+
+    if (!urlDestino.startsWith('http://') && !urlDestino.startsWith('https://')) {
+      urlDestino = 'https://' + urlDestino;
+    }
+
+    // Buscar tags disponibles
+    const dispSnap = await db.collection('inventario_nfc')
+      .where('estado', '==', 'disponible')
+      .get();
+
+    const disponibles = dispSnap.docs.sort((a, b) => a.id.localeCompare(b.id));
+
+    if (disponibles.length < cantidad) {
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `⚠️ Solo hay *${disponibles.length}* tags disponibles y pediste *${cantidad}*. Crea más con */nfc_crear ${cantidad - disponibles.length}*.`
+      );
+      return;
+    }
+
+    // Obtener nombre del negocio si existe en clientes
+    const clienteDoc = await db.collection('clientes').doc(tel).get();
+    const clienteData = clienteDoc.exists ? clienteDoc.data() : {};
+    const negocioNombre = clienteData.lead?.negocio || clienteData.nombre || tel;
+
+    const seleccionados = disponibles.slice(0, cantidad);
+    const batch = db.batch();
+    const listaLinks = [];
+
+    seleccionados.forEach(doc => {
+      batch.update(doc.ref, {
+        estado: 'asignado',
+        clienteTelefono: tel,
+        negocioNombre,
+        urlDestino,
+        asignado_en: admin.firestore.FieldValue.serverTimestamp()
+      });
+      listaLinks.push(`• *#${doc.id}* → https://trega.app/t/${doc.id}`);
+    });
+
+    await batch.commit();
+
+    const primerId = seleccionados[0].id;
+    const qrEjemplo = `https://api.qrserver.com/v1/create-qr-code/?size=500x500&data=${encodeURIComponent(`https://trega.app/t/${primerId}`)}`;
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `✅ *${cantidad} tags NFC asignados a ${negocioNombre}* (${tel})\n\n` +
+      `🔗 *Destino:* ${urlDestino}\n\n` +
+      `*Enlaces permanentes (para grabar en chips/QR):*\n${listaLinks.slice(0, 10).join('\n')}` +
+      (listaLinks.length > 10 ? `\n_...y ${listaLinks.length - 10} más._` : '') +
+      `\n\n🖼️ *QR del #${primerId} (listo para escanear/imprimir):*\n${qrEjemplo}\n\n_Usa /nfc_qr [id] para obtener el QR de cualquier otro tag._`
+    );
+    return;
+  }
+
+  if (comando === '/nfc_qr') {
+    const tagId = String(partes[1] || '').replace(/\D/g, '').padStart(4, '0');
+    if (!partes[1]) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Uso correcto: */nfc_qr 0001*');
+      return;
+    }
+
+    const doc = await db.collection('inventario_nfc').doc(tagId).get();
+    if (!doc.exists) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `⚠️ El tag *#${tagId}* no existe.`);
+      return;
+    }
+
+    const d = doc.data();
+    const urlPermanente = `https://trega.app/t/${tagId}`;
+    const urlQR = `https://api.qrserver.com/v1/create-qr-code/?size=500x500&data=${encodeURIComponent(urlPermanente)}`;
+
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `🏷️ *Tag NFC #${tagId}*\n• Estado: *${d.estado}*\n• Negocio: ${d.negocioNombre || 'Sin asignar'}\n• Escaneos: ${d.escaneos || 0}\n• Link: ${urlPermanente}\n\n🖼️ *Código QR:*\n${urlQR}`
+    );
+    return;
+  }
+
+  if (comando === '/nfc_pausar' || comando === '/nfc_activar') {
+    const tel = limpiarTel(partes[1]);
+    if (!tel || tel.length < 10) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `⚠️ Uso correcto: *${comando} 3111540538*`);
+      return;
+    }
+
+    const nuevoEstado = comando === '/nfc_pausar' ? 'suspendido' : 'asignado';
+    const snap = await db.collection('inventario_nfc')
+      .where('clienteTelefono', '==', tel)
+      .get();
+
+    if (snap.empty) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `⚠️ No hay tags NFC vinculados al número *${tel}*.`);
+      return;
+    }
+
+    const batch = db.batch();
+    snap.docs.forEach(doc => batch.update(doc.ref, { estado: nuevoEstado }));
+    await batch.commit();
+
+    const icono = nuevoEstado === 'suspendido' ? '🔴 Suspendidos' : '🟢 Reactivados';
+    await enviarMensajeWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `${icono} *${snap.size} tags NFC* del cliente *${tel}*.`
+    );
+    return;
+  }
+
   // /ayuda o comando desconocido
   await enviarMensajeWhatsApp(
     phoneId,
