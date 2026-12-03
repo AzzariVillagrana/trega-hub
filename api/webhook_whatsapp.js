@@ -148,6 +148,30 @@ export default async function handler(req, res) {
           const clienteRef = db.collection('clientes').doc(numeroRemitente);
           const clienteData = await registrarOActualizarCliente(clienteRef, nombrePerfil);
 
+          // B1. Portal de Autogestión del Cliente (Botones, Listas y Flujos Guiados)
+          const textoCliLower = (entrada.textoHistorial || '').trim().toLowerCase();
+
+          if (tipo === 'interactive' && entrada.opcionId && entrada.opcionId.startsWith('c_')) {
+            await procesarOpcionCliente(db, admin, phoneId, configNegocio, clienteRef, numeroRemitente, clienteData, entrada.opcionId);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
+          if (tipo === 'text' && ['mi cuenta', 'contratar', 'portal', 'gestionar', 'menu', 'menú'].includes(textoCliLower)) {
+            await clienteRef.update({ clientState: null });
+            await enviarMenuCliente(phoneId, numeroRemitente, clienteData);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
+          if (clienteData.clientState && tipo === 'text') {
+            if (['cancelar', '/cancelar'].includes(textoCliLower)) {
+              await clienteRef.update({ clientState: null });
+              await enviarMensajeWhatsApp(phoneId, numeroRemitente, '❌ Operación cancelada. Escribe *mi cuenta* cuando quieras volver.');
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+            await procesarPasoGuiadoCliente(db, admin, phoneId, configNegocio, clienteRef, numeroRemitente, clienteData, entrada.textoHistorial);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+
           if (clienteData.botPausado) {
             await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
             console.log(`Bot pausado para ${numeroRemitente} (esperando respuesta humana).`);
