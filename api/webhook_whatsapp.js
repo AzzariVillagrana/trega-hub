@@ -11,6 +11,11 @@ import {
   procesarOpcionMenuAdmin,
   procesarPasoGuiadoAdmin
 } from '../lib/admin_menu.js';
+import {
+  enviarMenuCliente,
+  procesarOpcionCliente,
+  procesarPasoGuiadoCliente
+} from '../lib/client_portal.js';
 
 // 1. INICIALIZAR FIREBASE ADMIN
 if (!admin.apps.length) {
