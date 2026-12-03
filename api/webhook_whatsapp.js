@@ -471,9 +471,15 @@ async function extraerYGuardarLead(clienteRef, textoRespuesta) {
       esLead: true,
       lead_actualizado: admin.firestore.FieldValue.serverTimestamp()
     };
+
+    const camposPrimarios = ['nombreContacto', 'negocio', 'giro', 'ciudad', 'correo', 'direccion', 'contactoPrevio'];
+
     for (const [clave, valor] of Object.entries(datosNuevos)) {
       if (valor !== null && valor !== undefined && valor !== '') {
         actualizacion[`lead.${clave}`] = valor;
+        if (camposPrimarios.includes(clave)) {
+          actualizacion[`datosPrimarios.${clave}`] = valor;
+        }
       }
     }
     await clienteRef.update(actualizacion);
