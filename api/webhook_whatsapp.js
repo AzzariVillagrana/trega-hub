@@ -63,7 +63,7 @@ export default async function handler(req, res) {
           const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
           const mensajeCitadoId = mensaje.context?.id || null;
 
-          // Procesar entrada (texto, audio o imagen)
+          // Procesar entrada (texto, audio, imagen o botón/lista interactiva)
           const entrada = await procesarEntradaMensaje(mensaje);
 
           if (!entrada) {
@@ -83,13 +83,42 @@ export default async function handler(req, res) {
           // RUTA A: PANEL DE ADMINISTRADOR POR WHATSAPP
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
-            // A1. Comandos de control (/estado, /pausar, /activar, /pendientes, /leads, /prompt, /catalogo, /reactivar, /escribir, /ayuda)
+            const textoLower = (entrada.textoHistorial || '').trim().toLowerCase();
+
+            // A1. Respuesta a un botón o lista del Menú Interactivo
+            if (tipo === 'interactive' && entrada.opcionId) {
+              await procesarOpcionMenuAdmin(phoneId, configNegocio, entrada.opcionId);
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A2. Abrir Menú Interactivo escribiendo "menu", "/menu" o "panel"
+            if (tipo === 'text' && ['menu', 'menú', '/menu', '/menú', 'panel'].includes(textoLower)) {
+              await db.collection('negocios').doc(phoneId).update({ adminState: null });
+              await enviarMenuAdmin(phoneId, configNegocio);
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A3. Cancelar cualquier flujo guiado en curso
+            if (tipo === 'text' && ['cancelar', '/cancelar'].includes(textoLower)) {
+              await db.collection('negocios').doc(phoneId).update({ adminState: null });
+              await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '❌ Operación cancelada. Escribe *menu* para abrir el panel.');
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A4. Comandos directos con "/" (siguen funcionando como atajo rápido)
             if (tipo === 'text' && entrada.textoHistorial.startsWith('/')) {
+              await db.collection('negocios').doc(phoneId).update({ adminState: null });
               await procesarComandoAdmin(phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            // A2. Respuesta a una escalación pendiente (soporta texto o nota de voz)
+            // A5. Si el admin está respondiendo a un paso guiado del menú
+            if (configNegocio.adminState && tipo === 'text') {
+              await procesarPasoGuiadoAdmin(phoneId, configNegocio, entrada.textoHistorial);
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A6. Respuesta a una escalación pendiente (soporta texto o nota de voz)
             const escalacion = await buscarEscalacionPendiente(phoneId, mensajeCitadoId);
             if (escalacion) {
               await procesarSolucionAdmin(phoneId, configNegocio, escalacion, entrada);
@@ -180,7 +209,241 @@ Ejemplo: [ESCALAR] El cliente pregunta si podemos hacerle un 15% de descuento po
   return res.status(405).json({ error: 'Método no permitido' });
 }
 
-// --- PROCESAMIENTO MULTIMODAL (TEXTO, AUDIO, IMAGEN) ---
+// --- MENÚ INTERACTIVO Y FLUJOS GUIADOS DEL ADMIN ---
+
+async function enviarMenuAdmin(phoneId, configNegocio) {
+  const estadoBot = configNegocio.botActivo ? '🟢 Activo' : '🔴 Pausado';
+
+  const secciones = [
+    {
+      title: 'Control del Bot',
+      rows: [
+        { id: 'adm_estado', title: 'Estado y pendientes', description: 'Ver estado global y escalaciones' },
+        { id: 'adm_toggle_bot', title: 'Pausar / Activar Bot', description: `Actual: ${estadoBot}` },
+        { id: 'adm_prompt', title: 'Editar Prompt', description: 'Cambiar instrucciones de la IA' }
+      ]
+    },
+    {
+      title: 'Ventas y CRM',
+      rows: [
+        { id: 'adm_leads', title: 'Ver últimos Leads', description: 'Lista de prospectos calificados' },
+        { id: 'adm_catalogo', title: 'Actualizar Catálogo', description: 'Editar planes, precios y FAQs' },
+        { id: 'adm_escribir', title: 'Escribir a cliente', description: 'Enviar mensaje manual desde Trega' }
+      ]
+    },
+    {
+      title: 'Hardware NFC',
+      rows: [
+        { id: 'adm_nfc_estado', title: 'Inventario NFC', description: 'Disponibles, asignados y escaneos' },
+        { id: 'adm_nfc_crear', title: 'Crear lote NFC', description: 'Generar nuevos IDs en inventario' },
+        { id: 'adm_nfc_asignar', title: 'Asignar NFC', description: 'Vincular tags y QR a un cliente' },
+        { id: 'adm_nfc_toggle', title: 'Pausar / Activar NFC', description: 'Suspender o reactivar por cliente' }
+      ]
+    }
+  ];
+
+  await enviarListaWhatsApp(
+    phoneId,
+    configNegocio.adminPhone,
+    'Panel de Control Trega',
+    `Estado del bot: *${estadoBot}*\nSelecciona una opción para gestionar tu sistema sin escribir comandos:`,
+    'Escribe "cancelar" para salir de cualquier paso',
+    'Abrir Panel',
+    secciones
+  );
+}
+
+async function procesarOpcionMenuAdmin(phoneId, configNegocio, opcionId) {
+  const negocioRef = db.collection('negocios').doc(phoneId);
+
+  // Botones dinámicos de Pausar / Activar NFC para un teléfono específico
+  if (opcionId.startsWith('nfc_pausar_')) {
+    const tel = opcionId.replace('nfc_pausar_', '');
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/nfc_pausar ${tel}`);
+    return;
+  }
+  if (opcionId.startsWith('nfc_activar_')) {
+    const tel = opcionId.replace('nfc_activar_', '');
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/nfc_activar ${tel}`);
+    return;
+  }
+
+  switch (opcionId) {
+    case 'adm_estado':
+      await procesarComandoAdmin(phoneId, configNegocio, '/estado');
+      await procesarComandoAdmin(phoneId, configNegocio, '/pendientes');
+      break;
+
+    case 'adm_toggle_bot':
+      await procesarComandoAdmin(phoneId, configNegocio, configNegocio.botActivo ? '/pausar' : '/activar');
+      break;
+
+    case 'adm_leads':
+      await procesarComandoAdmin(phoneId, configNegocio, '/leads');
+      break;
+
+    case 'adm_nfc_estado':
+      await procesarComandoAdmin(phoneId, configNegocio, '/nfc_estado');
+      break;
+
+    case 'adm_prompt':
+      await negocioRef.update({ adminState: { paso: 'esperando_prompt', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `📝 *Prompt actual:*\n${configNegocio.systemPrompt || '(Vacío)'}\n\n👉 *Envía ahora el nuevo texto del prompt* (o escribe *cancelar*).`
+      );
+      break;
+
+    case 'adm_catalogo':
+      await negocioRef.update({ adminState: { paso: 'esperando_catalogo', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `📦 *Actualizar Catálogo*\n\n👉 *Envía ahora el texto completo del nuevo catálogo* (o escribe *cancelar*).`
+      );
+      break;
+
+    case 'adm_escribir':
+      await negocioRef.update({ adminState: { paso: 'esperando_escribir_tel', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `💬 *Escribir a cliente*\n\n👉 *Paso 1/2:* Envía el número de teléfono del cliente (10 dígitos).`
+      );
+      break;
+
+    case 'adm_nfc_crear':
+      await negocioRef.update({ adminState: { paso: 'esperando_nfc_crear', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `🏷️ *Crear lote NFC*\n\n👉 ¿Cuántos tags NFC deseas crear en inventario? (Envía solo un número del 1 al 50).`
+      );
+      break;
+
+    case 'adm_nfc_asignar':
+      await negocioRef.update({ adminState: { paso: 'esperando_nfc_asignar_tel', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `🔗 *Asignar NFC a cliente*\n\n👉 *Paso 1/3:* Envía el teléfono del cliente (10 dígitos).`
+      );
+      break;
+
+    case 'adm_nfc_toggle':
+      await negocioRef.update({ adminState: { paso: 'esperando_nfc_toggle_tel', datos: {} } });
+      await enviarMensajeWhatsApp(
+        phoneId,
+        configNegocio.adminPhone,
+        `⚡ *Pausar / Activar NFC de cliente*\n\n👉 Envía el teléfono del cliente (10 dígitos).`
+      );
+      break;
+
+    default:
+      await enviarMenuAdmin(phoneId, configNegocio);
+  }
+}
+
+async function procesarPasoGuiadoAdmin(phoneId, configNegocio, texto) {
+  const negocioRef = db.collection('negocios').doc(phoneId);
+  const { paso, datos = {} } = configNegocio.adminState;
+
+  if (paso === 'esperando_prompt') {
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/prompt ${texto}`);
+    return;
+  }
+
+  if (paso === 'esperando_catalogo') {
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/catalogo ${texto}`);
+    return;
+  }
+
+  if (paso === 'esperando_escribir_tel') {
+    const tel = limpiarTel(texto);
+    if (tel.length < 10) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Número inválido. Envía un teléfono de 10 dígitos (o escribe *cancelar*).');
+      return;
+    }
+    await negocioRef.update({ adminState: { paso: 'esperando_escribir_msg', datos: { tel } } });
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `👉 *Paso 2/2:* Escribe el mensaje que quieres enviarle a *${tel}*:`);
+    return;
+  }
+
+  if (paso === 'esperando_escribir_msg') {
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/escribir ${datos.tel} ${texto}`);
+    return;
+  }
+
+  if (paso === 'esperando_nfc_crear') {
+    const cantidad = parseInt(texto, 10);
+    if (isNaN(cantidad) || cantidad < 1 || cantidad > 50) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Envía un número válido entre 1 y 50 (o escribe *cancelar*).');
+      return;
+    }
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/nfc_crear ${cantidad}`);
+    return;
+  }
+
+  if (paso === 'esperando_nfc_asignar_tel') {
+    const tel = limpiarTel(texto);
+    if (tel.length < 10) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Número inválido. Envía un teléfono de 10 dígitos (o escribe *cancelar*).');
+      return;
+    }
+    await negocioRef.update({ adminState: { paso: 'esperando_nfc_asignar_cant', datos: { tel } } });
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `👉 *Paso 2/3:* ¿Cuántos tags NFC le vamos a asignar a *${tel}*?`);
+    return;
+  }
+
+  if (paso === 'esperando_nfc_asignar_cant') {
+    const cantidad = parseInt(texto, 10);
+    if (isNaN(cantidad) || cantidad < 1) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Envía una cantidad numérica válida (ej. 5).');
+      return;
+    }
+    await negocioRef.update({ adminState: { paso: 'esperando_nfc_asignar_url', datos: { ...datos, cantidad } } });
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `👉 *Paso 3/3:* Envía la URL de destino del menú (ej. https://trega.app/m/mariscos):`);
+    return;
+  }
+
+  if (paso === 'esperando_nfc_asignar_url') {
+    await negocioRef.update({ adminState: null });
+    await procesarComandoAdmin(phoneId, configNegocio, `/nfc_asignar ${datos.tel} ${datos.cantidad} ${texto.trim()}`);
+    return;
+  }
+
+  if (paso === 'esperando_nfc_toggle_tel') {
+    const tel = limpiarTel(texto);
+    if (tel.length < 10) {
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⚠️ Número inválido. Envía un teléfono de 10 dígitos (o escribe *cancelar*).');
+      return;
+    }
+    await negocioRef.update({ adminState: null });
+    await enviarBotonesWhatsApp(
+      phoneId,
+      configNegocio.adminPhone,
+      `¿Qué deseas hacer con los tags NFC del cliente *${tel}*?`,
+      [
+        { id: `nfc_pausar_${tel}`, title: '🔴 Suspender NFC' },
+        { id: `nfc_activar_${tel}`, title: '🟢 Reactivar NFC' }
+      ]
+    );
+    return;
+  }
+
+  // Fallback si hubiera un estado desconocido
+  await negocioRef.update({ adminState: null });
+  await enviarMenuAdmin(phoneId, configNegocio);
+}
+
+// --- PROCESAMIENTO MULTIMODAL (TEXTO, AUDIO, IMAGEN, INTERACTIVO) ---
 
 async function procesarEntradaMensaje(mensaje) {
   if (mensaje.type === 'text') {
@@ -188,6 +451,16 @@ async function procesarEntradaMensaje(mensaje) {
     return {
       textoHistorial: texto,
       partesGemini: texto
+    };
+  }
+
+  if (mensaje.type === 'interactive') {
+    const reply = mensaje.interactive?.list_reply || mensaje.interactive?.button_reply;
+    if (!reply) return null;
+    return {
+      opcionId: reply.id,
+      textoHistorial: reply.title || reply.id,
+      partesGemini: reply.title || reply.id
     };
   }
 
@@ -222,7 +495,6 @@ async function procesarEntradaMensaje(mensaje) {
 async function descargarMediaWhatsApp(mediaId) {
   const token = process.env.WHATSAPP_TOKEN;
 
-  // 1. Obtener la URL temporal del archivo
   const metaRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
     headers: { 'Authorization': `Bearer ${token}` }
   });
@@ -232,7 +504,6 @@ async function descargarMediaWhatsApp(mediaId) {
   }
   const metaData = await metaRes.json();
 
-  // 2. Descargar el binario y convertir a base64
   const fileRes = await fetch(metaData.url, {
     headers: { 'Authorization': `Bearer ${token}` }
   });
@@ -243,7 +514,6 @@ async function descargarMediaWhatsApp(mediaId) {
 
   const arrayBuffer = await fileRes.arrayBuffer();
   const base64 = Buffer.from(arrayBuffer).toString('base64');
-  // Limpiar parámetros extra como "; codecs=opus" para compatibilidad con Gemini
   const mimeType = (metaData.mime_type || 'audio/ogg').split(';')[0].trim();
 
   return { base64, mimeType };
@@ -251,23 +521,22 @@ async function descargarMediaWhatsApp(mediaId) {
 
 // --- COMANDOS DE ADMINISTRADOR ---
 
+function limpiarTel(raw) {
+  const digitos = String(raw || '').replace(/\D/g, '');
+  if (digitos.length === 10) return '52' + digitos;
+  if (digitos.startsWith('521') && digitos.length === 13) return '52' + digitos.slice(3);
+  return digitos;
+}
+
 async function procesarComandoAdmin(phoneId, configNegocio, texto) {
   const partes = texto.trim().split(/\s+/);
   const comando = partes[0].toLowerCase();
   const restoTexto = texto.trim().slice(comando.length).trim();
   const negocioRef = db.collection('negocios').doc(phoneId);
 
-  // Normaliza teléfonos escritos por el admin (acepta 10 dígitos, 52... o 521...)
-  const limpiarTel = (raw) => {
-    const digitos = String(raw || '').replace(/\D/g, '');
-    if (digitos.length === 10) return '52' + digitos;
-    if (digitos.startsWith('521') && digitos.length === 13) return '52' + digitos.slice(3);
-    return digitos;
-  };
-
   if (comando === '/pausar') {
     await negocioRef.update({ botActivo: false });
-    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⏸️ *Bot pausado globalmente.* Ningún cliente recibirá respuestas automáticas hasta que envíes /activar.');
+    await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, '⏸️ *Bot pausado globalmente.* Ningún cliente recibirá respuestas automáticas hasta que lo reactives.');
     return;
   }
 
@@ -354,7 +623,7 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
       await enviarMensajeWhatsApp(
         phoneId,
         configNegocio.adminPhone,
-        `📝 *Prompt actual:*\n\n${configNegocio.systemPrompt || '(Sin configurar)'}\n\n_Para cambiarlo, envía: /prompt [nuevas instrucciones]_`
+        `📝 *Prompt actual:*\n\n${configNegocio.systemPrompt || '(Sin configurar)'}`
       );
       return;
     }
@@ -373,7 +642,7 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
       await enviarMensajeWhatsApp(
         phoneId,
         configNegocio.adminPhone,
-        `📦 *Catálogo / Base de conocimiento actual:*\n\n${configNegocio.baseConocimiento || '(Vacío)'}\n\n_Para actualizarlo, envía: /catalogo [toda la info de servicios y precios]_`
+        `📦 *Catálogo / Base de conocimiento actual:*\n\n${configNegocio.baseConocimiento || '(Vacío)'}`
       );
       return;
     }
@@ -404,7 +673,6 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
 
     await clienteRef.update({ botPausado: false });
 
-    // Cerrar escalaciones pendientes de ese cliente para mantener limpia la lista
     const escSnap = await db.collection('escalaciones')
       .where('estado', '==', 'pendiente')
       .get();
@@ -433,11 +701,10 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
 
     const enviadoId = await enviarMensajeWhatsApp(phoneId, tel, mensajeTexto);
     if (!enviadoId) {
-      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `❌ No se pudo enviar el mensaje a *${tel}* (revisa los logs de Vercel; recuerda que si pasaron más de 24h desde su último mensaje, Meta bloquea texto libre).`);
+      await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, `❌ No se pudo enviar el mensaje a *${tel}* (recuerda que si pasaron más de 24h desde su último mensaje, Meta bloquea texto libre).`);
       return;
     }
 
-    // Guardar en Firestore para que la IA tenga contexto si el cliente responde
     const clienteRef = db.collection('clientes').doc(tel);
     await registrarOActualizarCliente(clienteRef, 'Cliente WhatsApp');
     await guardarMensaje(clienteRef, 'model', mensajeTexto);
@@ -452,7 +719,6 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     const cantidad = Math.min(Math.max(parseInt(partes[1], 10) || 5, 1), 50);
     const snap = await db.collection('inventario_nfc').get();
 
-    // Calcular el siguiente número secuencial (0001, 0002...)
     let maxNum = 0;
     snap.docs.forEach(d => {
       const n = parseInt(d.id, 10);
@@ -483,7 +749,7 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     await enviarMensajeWhatsApp(
       phoneId,
       configNegocio.adminPhone,
-      `🏷️ *${cantidad} tags NFC creados en inventario*\n\n• Rango: *#${primero}* al *#${ultimo}*\n• Enlace ejemplo: https://trega.app/t/${primero}\n\n_Usa /nfc_asignar [tel] [cantidad] [url] para vincularlos a un cliente._`
+      `🏷️ *${cantidad} tags NFC creados en inventario*\n\n• Rango: *#${primero}* al *#${ultimo}*\n• Enlace ejemplo: https://trega.app/t/${primero}`
     );
     return;
   }
@@ -526,7 +792,6 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
       urlDestino = 'https://' + urlDestino;
     }
 
-    // Buscar tags disponibles
     const dispSnap = await db.collection('inventario_nfc')
       .where('estado', '==', 'disponible')
       .get();
@@ -537,12 +802,11 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
       await enviarMensajeWhatsApp(
         phoneId,
         configNegocio.adminPhone,
-        `⚠️ Solo hay *${disponibles.length}* tags disponibles y pediste *${cantidad}*. Crea más con */nfc_crear ${cantidad - disponibles.length}*.`
+        `⚠️ Solo hay *${disponibles.length}* tags disponibles y pediste *${cantidad}*. Crea más desde *menu* > *Crear lote NFC*.`
       );
       return;
     }
 
-    // Obtener nombre del negocio si existe en clientes
     const clienteDoc = await db.collection('clientes').doc(tel).get();
     const clienteData = clienteDoc.exists ? clienteDoc.data() : {};
     const negocioNombre = clienteData.lead?.negocio || clienteData.nombre || tel;
@@ -572,9 +836,9 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
       configNegocio.adminPhone,
       `✅ *${cantidad} tags NFC asignados a ${negocioNombre}* (${tel})\n\n` +
       `🔗 *Destino:* ${urlDestino}\n\n` +
-      `*Enlaces permanentes (para grabar en chips/QR):*\n${listaLinks.slice(0, 10).join('\n')}` +
+      `*Enlaces permanentes:*\n${listaLinks.slice(0, 10).join('\n')}` +
       (listaLinks.length > 10 ? `\n_...y ${listaLinks.length - 10} más._` : '') +
-      `\n\n🖼️ *QR del #${primerId} (listo para escanear/imprimir):*\n${qrEjemplo}\n\n_Usa /nfc_qr [id] para obtener el QR de cualquier otro tag._`
+      `\n\n🖼️ *QR del #${primerId}:*\n${qrEjemplo}\n\n_Usa /nfc_qr [id] para obtener el QR de otro tag._`
     );
     return;
   }
@@ -634,21 +898,8 @@ async function procesarComandoAdmin(phoneId, configNegocio, texto) {
     return;
   }
 
-  // /ayuda o comando desconocido
-  await enviarMensajeWhatsApp(
-    phoneId,
-    configNegocio.adminPhone,
-    `🛠️ *Comandos de Administrador*\n\n` +
-    `• */estado* — Ver estado del bot y pendientes\n` +
-    `• */pendientes* — Listar clientes esperando respuesta\n` +
-    `• */leads* — Ver últimos prospectos calificados\n` +
-    `• */pausar* — Apagar el bot globalmente\n` +
-    `• */activar* — Encender el bot globalmente\n` +
-    `• */prompt* — Ver o actualizar instrucciones del bot\n` +
-    `• */catalogo* — Ver o actualizar planes, precios y FAQs\n` +
-    `• */reactivar [tel]* — Reactivar bot para un cliente\n` +
-    `• */escribir [tel] [msg]* — Enviar mensaje a un cliente`
-  );
+  // Cualquier otro comando o /ayuda abre el Menú Interactivo
+  await enviarMenuAdmin(phoneId, configNegocio);
 }
 
 // --- LÓGICA DE ESCALACIÓN Y ADMIN ---
@@ -859,7 +1110,6 @@ async function extraerYGuardarLead(clienteRef, textoRespuesta) {
     console.warn('No se pudo parsear el JSON de [LEAD]:', err.message);
   }
 
-  // Devolver el texto completamente limpio sin la etiqueta oculta
   return textoRespuesta.replace(/\[LEAD:\{[\s\S]*?\}\]/g, '').trim();
 }
 
@@ -976,5 +1226,75 @@ async function enviarMensajeWhatsApp(phoneId, numeroDestino, texto) {
   }
 
   console.log(`Mensaje entregado con éxito a ${numeroDestino}.`);
+  return data.messages?.[0]?.id || null;
+}
+
+async function enviarListaWhatsApp(phoneId, numeroDestino, tituloHeader, cuerpo, pie, textoBoton, secciones) {
+  const token = process.env.WHATSAPP_TOKEN;
+  const url = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
+
+  const respuesta = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: numeroDestino,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        header: { type: 'text', text: tituloHeader },
+        body: { text: cuerpo },
+        footer: { text: pie },
+        action: {
+          button: textoBoton,
+          sections: secciones
+        }
+      }
+    })
+  });
+
+  const data = await respuesta.json();
+  if (!respuesta.ok) {
+    console.error('Error enviando lista interactiva:', data);
+    return null;
+  }
+  return data.messages?.[0]?.id || null;
+}
+
+async function enviarBotonesWhatsApp(phoneId, numeroDestino, cuerpo, botones) {
+  const token = process.env.WHATSAPP_TOKEN;
+  const url = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
+
+  const respuesta = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: numeroDestino,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: cuerpo },
+        action: {
+          buttons: botones.map(b => ({
+            type: 'reply',
+            reply: { id: b.id, title: b.title }
+          }))
+        }
+      }
+    })
+  });
+
+  const data = await respuesta.json();
+  if (!respuesta.ok) {
+    console.error('Error enviando botones interactivos:', data);
+    return null;
+  }
   return data.messages?.[0]?.id || null;
 }
