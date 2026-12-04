@@ -4,7 +4,7 @@ import {
   normalizarNumero,
   descargarMediaWhatsApp,
   enviarMensajeWhatsApp,
-  enviarPlantillaEscalacion
+  enviarBotonesWhatsApp
 } from '../lib/whatsapp.js';
 import {
   enviarMenuPrincipal,
@@ -16,6 +16,11 @@ import {
   procesarOpcionCliente,
   procesarPasoGuiadoCliente
 } from '../lib/client_portal.js';
+import {
+  obtenerServicios,
+  formatearCatalogoParaIA,
+  notificarOEncolarAdmin
+} from '../lib/services.js';
 
 // 1. INICIALIZAR FIREBASE ADMIN
 if (!admin.apps.length) {
@@ -74,7 +79,6 @@ export default async function handler(req, res) {
 
           const numeroRemitente = normalizarNumero(mensaje.from);
           const nombrePerfil = value?.contacts?.[0]?.profile?.name || 'Cliente WhatsApp';
-          const mensajeCitadoId = mensaje.context?.id || null;
 
           const entrada = await procesarEntradaMensaje(mensaje);
 
@@ -92,34 +96,38 @@ export default async function handler(req, res) {
           const configNegocio = await obtenerConfigNegocio(phoneId);
 
           // =========================================================
-          // RUTA A: PANEL DE ADMINISTRADOR POR WHATSAPP
+          // RUTA A: PANEL DE ADMINISTRADOR + MODO ENFOQUE
           // =========================================================
           if (configNegocio.adminPhone && numeroRemitente === configNegocio.adminPhone) {
             const textoLower = (entrada.textoHistorial || '').trim().toLowerCase();
 
+            // A1. Botones / Listas del menú admin
             if (tipo === 'interactive' && entrada.opcionId) {
               await procesarOpcionMenuAdmin(db, admin, phoneId, configNegocio, entrada.opcionId);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
+            // A2. Comandos globales (salen de cualquier flujo o enfoque)
             if (tipo === 'text' && ['menu', 'menú', '/menu', '/menú', 'panel', '/ayuda', 'cancelar', '/cancelar'].includes(textoLower)) {
-              await db.collection('negocios').doc(phoneId).update({ adminState: null });
-              await enviarMenuPrincipal(phoneId, configNegocio);
+              await db.collection('negocios').doc(phoneId).update({ adminState: null, adminFocus: null });
+              await enviarMenuPrincipal(phoneId, configNegocio, db);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
+            // A3. MODO ENFOQUE ACTIVO (Resolviendo un cliente específico de la cola)
+            if (configNegocio.adminFocus && (tipo === 'text' || tipo === 'audio')) {
+              await procesarRespuestaEnfoqueAdmin(phoneId, configNegocio, configNegocio.adminFocus, entrada);
+              return res.status(200).send('EVENT_RECEIVED');
+            }
+
+            // A4. Paso guiado de edición (tarifas, hardware, etc.)
             if (configNegocio.adminState && tipo === 'text') {
               await procesarPasoGuiadoAdmin(db, admin, phoneId, configNegocio, entrada.textoHistorial);
               return res.status(200).send('EVENT_RECEIVED');
             }
 
-            const escalacion = await buscarEscalacionPendiente(phoneId, mensajeCitadoId);
-            if (escalacion) {
-              await procesarSolucionAdmin(phoneId, configNegocio, escalacion, entrada);
-              return res.status(200).send('EVENT_RECEIVED');
-            }
-
-            await enviarMenuPrincipal(phoneId, configNegocio);
+            // A5. Cualquier otro mensaje del admin -> Abrir Panel con contador de pendientes
+            await enviarMenuPrincipal(phoneId, configNegocio, db);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
@@ -148,7 +156,7 @@ export default async function handler(req, res) {
               textoCliLower.includes('quiero contratar'))
           ) {
             await clienteRef.update({ clientState: null });
-            await enviarMenuCliente(phoneId, numeroRemitente, clienteData);
+            await enviarMenuCliente(db, phoneId, numeroRemitente, clienteData);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
@@ -168,22 +176,17 @@ export default async function handler(req, res) {
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          // B2. Control de expediente postventa (contrato activo + recepción de logo)
+          // B2. Preparar contexto completo para Gemini (Fuente Única de Servicios + CRM)
           const contratoActual = clienteData.servicios?.menu_nfc || clienteData.contrato || null;
           const estadoContrato = contratoActual ? contratoActual.estado : 'sin_contrato';
-
-          if (tipo === 'image' && estadoContrato === 'activo' && contratoActual?.datosSecundarios?.logoRecibido === false) {
-            await clienteRef.update({
-              'servicios.menu_nfc.datosSecundarios.logoRecibido': true,
-              'contrato.datosSecundarios.logoRecibido': true
-            });
-          }
 
           const historial = await obtenerHistorial(clienteRef, 8);
           await guardarMensaje(clienteRef, 'user', entrada.textoHistorial);
 
-          const bloqueConocimiento = configNegocio.baseConocimiento
-            ? `\n\nINFORMACIÓN OFICIAL DEL NEGOCIO (CATÁLOGO, PRECIOS Y FAQS):\n${configNegocio.baseConocimiento}`
+          const serviciosActivos = await obtenerServicios(db, true);
+          const bloqueServicios = `\n\nCATÁLOGO OFICIAL DE SERVICIOS Y TARIFAS (FUENTE ÚNICA):\n${formatearCatalogoParaIA(serviciosActivos)}`;
+          const bloqueExtras = configNegocio.baseConocimiento
+            ? `\n\nNOTAS Y FAQS ADICIONALES:\n${configNegocio.baseConocimiento}`
             : '';
 
           const dpActual = clienteData.datosPrimarios || {};
@@ -194,23 +197,23 @@ export default async function handler(req, res) {
 - Datos YA guardados: ${JSON.stringify(dpActual)}
 - Datos que FALTAN por recabar: ${faltantes.length > 0 ? faltantes.join(', ') : 'NINGUNO (Perfil completo)'}
 - Estado del contrato actual: ${estadoContrato}
-(IMPORTANTE: Si el estado del contrato es "activo", el cliente YA PAGÓ. NUNCA le pidas que contrate o pague de nuevo ni uses ABRIR_PORTAL al recibir su logo o menú; solo agradece, confirma que quedó registrado en su expediente y recuérdale que puede escribir "mi cuenta" para gestionar su servicio).`;
+(IMPORTANTE: Si el estado es "activo", el cliente YA PAGÓ. NUNCA le vuelvas a cobrar ni uses ABRIR_PORTAL; solo atiéndelo y recuérdale que puede escribir "mi cuenta" para gestionar su servicio).`;
 
-          const promptConReglas = `${configNegocio.systemPrompt}${bloqueConocimiento}${bloqueEstadoCRM}
+          const promptConReglas = `${configNegocio.systemPrompt}${bloqueServicios}${bloqueExtras}${bloqueEstadoCRM}
 
-FLUJO OBLIGATORIO DE ATENCIÓN Y VENTAS:
-1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural y conversacional. Nunca vuelvas a pedir un dato que ya esté en "Datos YA guardados".
-2. FILTRO DE CONTACTO PREVIO: Cuando ya tengas nombreContacto, negocio, giro y ciudad, pregunta únicamente si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
-  - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
-  - SI DICE QUE NO: Presenta la tarifa regular y precios exactos de la información oficial junto con los tiempos de entrega (menú digital en 24–48 h, acrílicos físicos en 5 a 7 días hábiles).
-3. CIERRE AUTOMÁTICO: Si el cliente aún NO tiene contrato activo y acepta contratar, pagar o activar, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace" ni incluyas etiquetas entre corchetes).
+FLUJO OBLIGATORIO DE ATENCIÓN Y TRANSPARENCIA:
+1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural. Nunca vuelvas a pedir un dato ya guardado.
+2. FILTRO DE CONTACTO PREVIO: Cuando tengas nombreContacto, negocio, giro y ciudad, pregunta si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
+   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
+   - SI DICE QUE NO: Explica con TOTAL TRANSPARENCIA el servicio, paquetes, esquema de cobro exacto, condiciones y tiempos de entrega del CATÁLOGO OFICIAL. NUNCA inventes pruebas gratis ni descuentos.
+3. CIERRE AUTOMÁTICO: Si el cliente aún NO tiene contrato activo y desea contratar o configurar su paquete, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace").
 
 REGLAS DE FORMATO WHATSAPP:
 - Usa SOLO un asterisco para negritas (*texto*). NUNCA uses doble asterisco (**).
-- Sé breve y directo.
+- Sé breve, claro y directo.
 
 FORMATO DE SALIDA OBLIGATORIO (JSON ESTRICTO):
-Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
+Responde ÚNICAMENTE con un objeto JSON válido:
 {
   "respuesta": "Tu mensaje limpio para el cliente por WhatsApp",
   "datosNuevos": {
@@ -226,7 +229,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
   "resumenEscalar": ""
 }
 Reglas del JSON:
-- En "datosNuevos", llena SOLO los campos que el cliente proporcionó en su último mensaje (deja los demás en null). Para "contactoPrevio" usa true o false solo si respondió esa pregunta.
+- En "datosNuevos", llena SOLO los campos nuevos del último mensaje (deja el resto en null). Para "contactoPrevio" usa true o false solo si respondió esa pregunta.
 - "accion" solo puede ser: "NINGUNA", "ABRIR_PORTAL" o "ESCALAR".
 - Usa "ESCALAR" únicamente si ya acordó tarifa especial con Azzari, pide descuentos especiales, más de 20 mesas o soporte complejo.`;
 
@@ -234,24 +237,22 @@ Reglas del JSON:
             promptConReglas,
             historial,
             entrada.partesGemini,
-            true // Modo JSON estricto activado
+            true
           );
 
           const parsed = parsearRespuestaIA(respuestaCruda);
 
-          // 1. Guardar SIEMPRE los datos nuevos detectados en Firestore
           if (parsed.datosNuevos && Object.keys(parsed.datosNuevos).length > 0) {
             await guardarDatosLead(clienteRef, parsed.datosNuevos);
           }
 
-          // 2. CANDADO ANTI-RÁFAGAS
+          // CANDADO ANTI-RÁFAGAS
           const docReciente = await clienteRef.get();
           if (docReciente.data()?.ultimoMsgId !== mensaje.id) {
             console.log(`Respuesta obsoleta descartada para ${numeroRemitente}.`);
             return res.status(200).send('EVENT_RECEIVED');
           }
 
-          // 3. Ejecutar acción correspondiente
           if (parsed.accion === 'ESCALAR') {
             await ejecutarEscalacion(
               phoneId,
@@ -271,7 +272,7 @@ Reglas del JSON:
 
             if (parsed.accion === 'ABRIR_PORTAL') {
               const clienteFresco = (await clienteRef.get()).data();
-              await enviarMenuCliente(phoneId, numeroRemitente, clienteFresco);
+              await enviarMenuCliente(db, phoneId, numeroRemitente, clienteFresco);
             }
           }
         }
@@ -286,6 +287,88 @@ Reglas del JSON:
   }
 
   return res.status(405).json({ error: 'Método no permitido' });
+}
+
+// =========================================================
+// MODO ENFOQUE: RESOLVER UN CLIENTE SIN CRUZAR CONTEXTOS
+// =========================================================
+async function procesarRespuestaEnfoqueAdmin(phoneId, configNegocio, focus, entradaAdmin) {
+  const clienteRef = db.collection('clientes').doc(focus.clienteTelefono);
+  const historial = await obtenerHistorial(clienteRef, 6);
+
+  const promptRedaccion = `${configNegocio.systemPrompt}
+
+TAREA ACTUAL:
+El administrador humano te acaba de dar la solución (por texto o nota de voz) para el cliente "${focus.titulo}" sobre el tema: "${focus.resumen}".
+Redacta un mensaje natural, claro y profesional para enviarle directamente al cliente por WhatsApp transmitiendo esta solución. No menciones que eres una IA ni que hablaste con un administrador, responde como parte del equipo.`;
+
+  const contenidoInstruccion = typeof entradaAdmin.partesGemini === 'string'
+    ? `Redacta la respuesta para el cliente siguiendo esta instrucción del administrador: ${entradaAdmin.partesGemini}`
+    : [
+        { text: 'Escucha o analiza la instrucción del administrador y redacta la respuesta profesional para el cliente:' },
+        ...entradaAdmin.partesGemini.filter(p => p.inlineData)
+      ];
+
+  const respuestaParaCliente = await generarRespuestaConMemoria(promptRedaccion, historial, contenidoInstruccion, false);
+
+  // 1. Enviar al cliente y reactivar su bot
+  await enviarMensajeWhatsApp(phoneId, focus.clienteTelefono, respuestaParaCliente);
+  await guardarMensaje(clienteRef, 'model', respuestaParaCliente);
+  await clienteRef.update({ botPausado: false });
+
+  // 2. Cerrar el asunto en cola_admin y liberar el Modo Enfoque
+  if (focus.colaId) {
+    await db.collection('cola_admin').doc(focus.colaId).update({
+      estado: 'resuelta',
+      instruccionAdmin: entradaAdmin.textoHistorial,
+      respuestaEnviada: respuestaParaCliente,
+      resuelta_en: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+  await db.collection('negocios').doc(phoneId).update({ adminFocus: null });
+
+  // 3. Revisar si quedaron más asuntos pendientes en la cola
+  const colaSnap = await db.collection('cola_admin').where('estado', '==', 'pendiente').get();
+  const restantes = colaSnap.docs.filter(d => d.data().phoneId === phoneId).length;
+
+  const avisoRestantes = restantes > 0
+    ? `\n\n🔔 Tienes *${restantes}* asunto(s) pendiente(s) en tu bandeja.`
+    : '\n\n✅ *Bandeja al día.* No tienes más asuntos pendientes.';
+
+  const botones = restantes > 0
+    ? [{ id: 'cat_cola', title: `🔔 Ver Pendientes (${restantes})` }, { id: 'nav_home', title: '🏠 Menú Principal' }]
+    : [{ id: 'nav_home', title: '🏠 Menú Principal' }];
+
+  await enviarBotonesWhatsApp(
+    phoneId,
+    configNegocio.adminPhone,
+    `✅ *Enviado a ${focus.titulo}:*\n"${respuestaParaCliente}"${avisoRestantes}`,
+    botones
+  );
+}
+
+// =========================================================
+// ESCALACIÓN HACIA LA COLA DEL ADMINISTRADOR
+// =========================================================
+async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroCliente, nombreCliente, ultimoMensaje, resumen, mensajePrevio = '') {
+  const mensajeParaCliente = mensajePrevio || 'Dame un momento, estoy consultando esto con el equipo para darte una respuesta exacta. Enseguida te confirmo.';
+  await clienteRef.update({ botPausado: true });
+  await guardarMensaje(clienteRef, 'model', mensajeParaCliente);
+  await enviarMensajeWhatsApp(phoneId, numeroCliente, mensajeParaCliente);
+
+  const detalleAdmin = `🚨 *Intervención requerida*\n\n` +
+    `👤 *Cliente:* ${nombreCliente} (${numeroCliente})\n` +
+    `💬 *Dijo:* "${ultimoMensaje}"\n` +
+    `📋 *Contexto:* ${resumen}\n\n` +
+    `_Abre tu Bandeja de Pendientes (escribe *menu*) y toca "Atender ahora" para responderle en Modo Enfoque._`;
+
+  await notificarOEncolarAdmin(
+    db, admin, phoneId, configNegocio, 'escalacion',
+    nombreCliente,
+    detalleAdmin,
+    numeroCliente,
+    enviarMensajeWhatsApp
+  );
 }
 
 // --- PARSEO Y GUARDADO ESTRUCTURADO ---
@@ -355,7 +438,6 @@ async function guardarDatosLead(clienteRef, datosNuevos) {
   }
 
   await clienteRef.set(payload, { merge: true });
-  console.log('Datos primarios/lead guardados en Firestore:', leadUpdate);
 }
 
 // --- PROCESAMIENTO MULTIMODAL ---
@@ -402,102 +484,6 @@ async function procesarEntradaMensaje(mensaje) {
   }
 
   return null;
-}
-
-// --- ESCALACIÓN Y SOLUCIÓN ---
-
-async function ejecutarEscalacion(phoneId, configNegocio, clienteRef, numeroCliente, nombreCliente, ultimoMensaje, resumen, mensajePrevio = '') {
-  const mensajeParaCliente = mensajePrevio || 'Dame un momento, estoy consultando esto con el equipo para darte una respuesta exacta. Enseguida te confirmo.';
-  await clienteRef.update({ botPausado: true });
-  await guardarMensaje(clienteRef, 'model', mensajeParaCliente);
-  await enviarMensajeWhatsApp(phoneId, numeroCliente, mensajeParaCliente);
-
-  if (!configNegocio.adminPhone) return;
-
-  let adminMessageId = await enviarPlantillaEscalacion(
-    phoneId,
-    configNegocio.adminPhone,
-    `${nombreCliente} (${numeroCliente})`,
-    ultimoMensaje,
-    resumen
-  );
-
-  if (!adminMessageId) {
-    const textoAdmin = `🚨 *Intervención requerida*\n\n` +
-      `👤 *Cliente:* ${nombreCliente} (${numeroCliente})\n` +
-      `💬 *Dijo:* "${ultimoMensaje}"\n` +
-      `📋 *Contexto:* ${resumen}\n\n` +
-      `_Responde a este mensaje (con texto o nota de voz) con la solución y yo se la redacto y envío al cliente._`;
-
-    adminMessageId = await enviarMensajeWhatsApp(phoneId, configNegocio.adminPhone, textoAdmin);
-  }
-
-  await db.collection('escalaciones').add({
-    phoneId,
-    clienteTelefono: numeroCliente,
-    clienteNombre: nombreCliente,
-    resumen,
-    ultimoMensaje,
-    adminMessageId: adminMessageId || null,
-    estado: 'pendiente',
-    timestamp: admin.firestore.FieldValue.serverTimestamp()
-  });
-}
-
-async function buscarEscalacionPendiente(phoneId, mensajeCitadoId) {
-  const snapshot = await db.collection('escalaciones').where('estado', '==', 'pendiente').get();
-  if (snapshot.empty) return null;
-
-  const docs = snapshot.docs
-    .map(doc => ({ id: doc.id, ...doc.data() }))
-    .filter(d => d.phoneId === phoneId);
-
-  if (docs.length === 0) return null;
-
-  if (mensajeCitadoId) {
-    const exacta = docs.find(d => d.adminMessageId === mensajeCitadoId);
-    if (exacta) return exacta;
-  }
-
-  docs.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
-  return docs[0];
-}
-
-async function procesarSolucionAdmin(phoneId, configNegocio, escalacion, entradaAdmin) {
-  const clienteRef = db.collection('clientes').doc(escalacion.clienteTelefono);
-  const historial = await obtenerHistorial(clienteRef, 6);
-
-  const promptRedaccion = `${configNegocio.systemPrompt}
-
-TAREA ACTUAL:
-El administrador humano te acaba de dar la solución (por texto o nota de voz) para el cliente "${escalacion.clienteNombre}" sobre el tema: "${escalacion.resumen}".
-Redacta un mensaje natural, claro y profesional para enviarle directamente al cliente por WhatsApp transmitiendo esta solución. No menciones que eres una IA ni que hablaste con un administrador, responde como parte del equipo.`;
-
-  const contenidoInstruccion = typeof entradaAdmin.partesGemini === 'string'
-    ? `Redacta la respuesta para el cliente siguiendo esta instrucción del administrador: ${entradaAdmin.partesGemini}`
-    : [
-        { text: 'Escucha o analiza la instrucción del administrador y redacta la respuesta profesional para el cliente:' },
-        ...entradaAdmin.partesGemini.filter(p => p.inlineData)
-      ];
-
-  const respuestaParaCliente = await generarRespuestaConMemoria(promptRedaccion, historial, contenidoInstruccion, false);
-
-  await enviarMensajeWhatsApp(phoneId, escalacion.clienteTelefono, respuestaParaCliente);
-  await guardarMensaje(clienteRef, 'model', respuestaParaCliente);
-  await clienteRef.update({ botPausado: false });
-
-  await db.collection('escalaciones').doc(escalacion.id).update({
-    estado: 'resuelta',
-    instruccionAdmin: entradaAdmin.textoHistorial,
-    respuestaEnviada: respuestaParaCliente,
-    fecha_resolucion: admin.firestore.FieldValue.serverTimestamp()
-  });
-
-  await enviarMensajeWhatsApp(
-    phoneId,
-    configNegocio.adminPhone,
-    `✅ *Enviado a ${escalacion.clienteNombre}:*\n"${respuestaParaCliente}"`
-  );
 }
 
 // --- FIRESTORE Y GEMINI ---
