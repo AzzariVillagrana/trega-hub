@@ -203,9 +203,9 @@ export default async function handler(req, res) {
 
 FLUJO OBLIGATORIO DE ATENCIÓN Y TRANSPARENCIA:
 1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural. Nunca vuelvas a pedir un dato ya guardado.
-2. FILTRO DE CONTACTO PREVIO: Cuando tengas nombreContacto, negocio, giro y ciudad, pregunta si ya había platicado personalmente con Azzari sobre algún acuerdo o tarifa especial.
-   - SI DICE QUE SÍ: No des precios regulares. Di que vas a validar su acuerdo preferencial y pon "accion": "ESCALAR".
-   - SI DICE QUE NO: Explica con TOTAL TRANSPARENCIA el servicio, paquetes, esquema de cobro exacto, condiciones y tiempos de entrega del CATÁLOGO OFICIAL. NUNCA inventes pruebas gratis ni descuentos.
+2. FILTRO DE PRIMER CONTACTO (SUTIL): Cuando tengas nombreContacto, negocio, giro y ciudad, pregunta de forma amable y natural si es la primera vez que tiene contacto con nosotros o si ya había platicado personalmente con Azzari. (NUNCA menciones las palabras "descuento", "tarifa especial" ni "negociación").
+   - SI DICE QUE YA HABLÓ CON AZZARI: No des precios aún. Dile que vas a revisar el seguimiento de su plática con Azzari para darle continuidad y pon "accion": "ESCALAR" con sus datos.
+   - SI ES SU PRIMER CONTACTO: Presenta con TOTAL TRANSPARENCIA los paquetes, opción a la medida (si aplica), esquema de cobro, beneficios/justificaciones, condiciones y tiempos de entrega del CATÁLOGO OFICIAL. NUNCA inventes pruebas gratis ni descuentos.
 3. CIERRE AUTOMÁTICO: Si el cliente aún NO tiene contrato activo y desea contratar o configurar su paquete, pon "accion": "ABRIR_PORTAL" y en "respuesta" indícale brevemente que toque el botón de abajo (NUNCA digas "haz clic en el enlace").
 
 REGLAS DE FORMATO WHATSAPP:
