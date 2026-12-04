@@ -13,6 +13,7 @@ import {
 } from '../lib/admin_menu.js';
 import {
   enviarMenuCliente,
+  iniciarContratacionDirecta,
   procesarOpcionCliente,
   procesarPasoGuiadoCliente
 } from '../lib/client_portal.js';
