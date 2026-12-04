@@ -205,8 +205,8 @@ export default async function handler(req, res) {
 FLUJO OBLIGATORIO DE ATENCIÓN Y TRANSPARENCIA:
 1. PERFILAMIENTO UNO A UNO: Revisa "Datos que FALTAN por recabar". Pide SOLO UN DATO POR MENSAJE de forma natural. Nunca vuelvas a pedir un dato ya guardado.
 2. FILTRO DE PRIMER CONTACTO (SUTIL): Cuando tengas nombreContacto, negocio, giro y ciudad, pregunta de forma amable y natural si es la primera vez que tiene contacto con nosotros o si ya había platicado personalmente con Azzari. (NUNCA menciones las palabras "descuento", "tarifa especial" ni "negociación").
-   - SI DICE QUE YA HABLÓ CON AZZARI: No des precios aún. Dile que vas a revisar el seguimiento de su plática con Azzari para darle continuidad y pon "accion": "ESCALAR" con sus datos.
-   - SI ES SU PRIMER CONTACTO: Presenta con TOTAL TRANSPARENCIA los paquetes, opción a la medida (si aplica), esquema de cobro, beneficios/justificaciones, condiciones y tiempos de entrega del CATÁLOGO OFICIAL. NUNCA inventes pruebas gratis ni descuentos.
+  - SI DICE QUE YA HABLÓ CON AZZARI: No des precios aún. Dile que vas a revisar el seguimiento de su plática con Azzari para darle continuidad y pon "accion": "ESCALAR" con sus datos.
+  - SI ES SU PRIMER CONTACTO: Presenta con TOTAL TRANSPARENCIA los paquetes, opción a la medida (si aplica), esquema de cobro, beneficios/justificaciones, condiciones y tiempos de entrega del CATÁLOGO OFICIAL. NUNCA inventes pruebas gratis ni descuentos.
 3. CIERRE AUTOMÁTICO: Si el cliente aún NO tiene contrato activo y elige un paquete o dice que quiere contratar, guarda el nombre del paquete en "datosNuevos.interes", pon "accion": "ABRIR_PORTAL" y en "respuesta" da una confirmación muy breve (ej. "¡Excelente elección! Vamos a configurar tu paquete.") SIN decir "toca el botón de abajo" ni "haz clic en el enlace".
 
 REGLAS DE FORMATO WHATSAPP:
@@ -272,8 +272,8 @@ Reglas del JSON:
             }
 
             if (parsed.accion === 'ABRIR_PORTAL') {
-              const clienteFresco = (await clienteRef.get()).data();
-              await iniciarContratacionDirecta(db, phoneId, numeroRemitente, clienteFresco);
+              const clienteFresco = (await clienteRef.get()).data() || {};
+              await iniciarContratacionDirecta(db, phoneId, numeroRemitente, clienteRef, clienteFresco);
             }
           }
         }
