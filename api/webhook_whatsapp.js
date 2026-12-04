@@ -273,7 +273,7 @@ Reglas del JSON:
 
             if (parsed.accion === 'ABRIR_PORTAL') {
               const clienteFresco = (await clienteRef.get()).data();
-              await enviarMenuCliente(db, phoneId, numeroRemitente, clienteFresco);
+              await iniciarContratacionDirecta(db, phoneId, numeroRemitente, clienteFresco);
             }
           }
         }
